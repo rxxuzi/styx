@@ -15,5 +15,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 rand_chacha = "0.10.0"
 getrandom = "0.2"
 
+[features]
+# Enables the `demo-tor` command: the same end-to-end exchange over a real
+# Tor onion service instead of localhost TCP. Heavy deps + live network.
+tor = ["styx-daemon/tor"]
+
 [lints]
 workspace = true

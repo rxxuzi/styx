@@ -13,6 +13,35 @@ styx-ipc = { path = "../styx-ipc" }
 tokio = { version = "1", features = ["net", "io-util", "rt", "macros"] }
 rand_core = "0.10.1"
 
+# Tor onion transport (SPEC §9.3). Heavy + needs live network, so it is
+# off by default: the hermetic TCP transport + e2e test stay the fast path.
+arti-client = { version = "0.39", optional = true, default-features = false, features = [
+    "tokio",
+    "rustls",
+    "onion-service-client",
+    "onion-service-service",
+] }
+tor-hsservice = { version = "0.39", optional = true }
+tor-cell = { version = "0.39", optional = true }
+tor-rtcompat = { version = "0.39", optional = true, features = ["tokio", "rustls"] }
+safelog = { version = "0.7", optional = true }
+futures = { version = "0.3", optional = true }
+# Arti's tor-dirmgr pulls rusqlite; on Windows there is no system sqlite3.lib,
+# so we force the `bundled` build (compiles SQLite from source via cc). Pulled
+# in only for feature unification — styx-daemon never touches rusqlite directly.
+rusqlite = { version = "0.38", optional = true, features = ["bundled"] }
+
+[features]
+tor = [
+    "dep:arti-client",
+    "dep:tor-hsservice",
+    "dep:tor-cell",
+    "dep:tor-rtcompat",
+    "dep:safelog",
+    "dep:futures",
+    "dep:rusqlite",
+]
+
 [dev-dependencies]
 rand_chacha = "0.10.0"
 

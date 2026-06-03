@@ -10,14 +10,20 @@
 //!
 //! The deliberate ordering (SPEC build plan): prove the whole proto stack
 //! connects and works over a trivial transport *before* taking on the heavy
-//! Tor dependency. Swapping Arti in later means implementing
-//! [`Transport`](transport::Transport) for an onion stream and changing
-//! nothing in `styx-proto` or in [`session`].
+//! Tor dependency. The Arti onion transport ([`onion`], behind the `tor`
+//! feature) implements the same [`Transport`](transport::Transport) /
+//! [`Listener`](transport::Listener) traits as the TCP transport, so it
+//! drops into [`session`] with no change to it or to `styx-proto`.
 
 pub mod framed;
+#[cfg(feature = "tor")]
+pub mod onion;
 pub mod session;
 pub mod transport;
 
 pub use framed::{FramedError, FramedStream};
 pub use session::{run_initiator, run_responder, BootstrapError, RATCHET_AD};
 pub use transport::{ByteStream, Listener, TcpListenerIncoming, TcpTransport, Transport};
+
+#[cfg(feature = "tor")]
+pub use onion::{OnionError, OnionListener, OnionTransport, STYX_ONION_PORT};
