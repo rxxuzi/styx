@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/styx-proto",
+    "crates/styx-ipc",
+    "crates/styx-daemon",
+    "crates/styx-tui",
+    "crates/styx-gui",
+    "crates/styx-cli",
+]
+
+[workspace.package]
+edition = "2021"
+license = "AGPL-3.0-or-later"
+authors = ["rxxuzi"]
+repository = "https://github.com/rxxuzi/styx"
+rust-version = "1.86"
+
+# clippy -D warnings is enforced in CI; these set the baseline.
+[workspace.lints.clippy]
+all = "warn"
+pedantic = "warn"
+
+# Baseline: warn on unsafe everywhere. styx-proto overrides to
+# #![forbid(unsafe_code)] at its crate root.
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"

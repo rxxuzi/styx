@@ -1,0 +1,19 @@
+[package]
+name = "styx-cli"
+version = "0.1.0"
+description = "Styx one-shot CLI commands."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+styx-ipc = { path = "../styx-ipc" }
+styx-proto = { path = "../styx-proto" }
+styx-daemon = { path = "../styx-daemon" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
+rand_chacha = "0.10.0"
+getrandom = "0.2"
+
+[lints]
+workspace = true

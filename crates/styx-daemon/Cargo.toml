@@ -1,0 +1,20 @@
+[package]
+name = "styx-daemon"
+version = "0.1.0"
+description = "Styx node daemon: Arti onion transport, queues, delivery, ZKP, IPC server."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+styx-proto = { path = "../styx-proto" }
+styx-ipc = { path = "../styx-ipc" }
+tokio = { version = "1", features = ["net", "io-util", "rt", "macros"] }
+rand_core = "0.10.1"
+
+[dev-dependencies]
+rand_chacha = "0.10.0"
+
+[lints]
+workspace = true
