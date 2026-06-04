@@ -53,6 +53,7 @@ arti-client = { version = "0.39", optional = true, default-features = false, fea
 ] }
 tor-hsservice = { version = "0.39", optional = true }
 tor-cell = { version = "0.39", optional = true }
+tor-proto = { version = "0.39", optional = true }
 tor-rtcompat = { version = "0.39", optional = true, features = ["tokio", "rustls"] }
 safelog = { version = "0.7", optional = true }
 futures = { version = "0.3", optional = true }
@@ -66,6 +67,7 @@ tor = [
     "dep:arti-client",
     "dep:tor-hsservice",
     "dep:tor-cell",
+    "dep:tor-proto",
     "dep:tor-rtcompat",
     "dep:safelog",
     "dep:futures",

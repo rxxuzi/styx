@@ -18,11 +18,12 @@
 //! rendezvous delays are expected; everything here fails closed (a clean
 //! error, never a silent fallback to a non-anonymous path).
 //!
-//! Not yet wired: cover traffic and fixed-`FRAME_SIZE` reads (§12 / §15.1.1),
-//! queue/relay mode (§9), and BEGIN-port filtering on the service side (we
-//! accept every inbound stream for the single-purpose bring-up; a conformant
-//! service checks the BEGIN port — `tor-hsservice` notes that not doing so
-//! is fingerprintable).
+//! The service answers only a `BEGIN` to its single Styx virtual port
+//! ([`STYX_ONION_PORT`]); every other request is refused, so it can never be
+//! used as an open proxy or general relay.
+//!
+//! Not yet wired: cover traffic and fixed-`FRAME_SIZE` reads (§12 / §15.1.1)
+//! and queue/relay mode (§9).
 
 use std::io;
 use std::sync::Arc;
@@ -33,6 +34,7 @@ use safelog::DisplayRedacted;
 use tor_cell::relaycell::msg::Connected;
 use tor_hsservice::config::OnionServiceConfigBuilder;
 use tor_hsservice::{handle_rend_requests, HsNickname, RunningOnionService, StreamRequest};
+use tor_proto::client::stream::IncomingStreamRequest;
 use tor_rtcompat::PreferredRuntime;
 
 use crate::transport::{Listener, Transport};
@@ -193,13 +195,53 @@ impl Listener for OnionListener {
                     "onion service stopped yielding streams",
                 ));
             };
-            // Accept the stream and send CONNECTED. (Milestone: accept every
-            // inbound stream; a conformant service would check the BEGIN
-            // port == STYX_ONION_PORT here.) A single failed stream must not
-            // tear down the listener, so skip it and keep serving.
+            // BEGIN-port filter: answer ONLY a BEGIN to the Styx port. Any
+            // other request (a different port, BEGIN_DIR, RESOLVE) is refused
+            // so the service can never be used as an open proxy or general
+            // relay. Dropping the request closes the stream; a failed accept
+            // must not tear down the listener, so keep serving either way.
+            let to_styx_port = matches!(
+                request.request(),
+                IncomingStreamRequest::Begin(begin) if port_is_styx(begin.port())
+            );
+            if !to_styx_port {
+                continue;
+            }
             if let Ok(stream) = request.accept(Connected::new_empty()).await {
                 return Ok(stream);
             }
+        }
+    }
+}
+
+/// Only the single Styx virtual port is served. Refusing every other port is
+/// what keeps the onion service from becoming an open proxy.
+const fn port_is_styx(port: u16) -> bool {
+    port == STYX_ONION_PORT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::port_is_styx;
+    use super::STYX_ONION_PORT;
+    use tor_cell::relaycell::msg::Begin;
+
+    // The port we gate on is read straight from the client's BEGIN cell, and
+    // only the Styx port passes. Common open-proxy targets are refused. (The
+    // full request-routing + drop path needs a live onion service; this locks
+    // the port decision the filter is built on.)
+    #[test]
+    fn only_styx_port_is_allowed() {
+        let styx = Begin::new("styx", STYX_ONION_PORT, 0u32).unwrap();
+        assert!(port_is_styx(styx.port()));
+
+        let other = Begin::new("styx", STYX_ONION_PORT.wrapping_add(1), 0u32).unwrap();
+        assert!(!port_is_styx(other.port()));
+
+        // HTTP / HTTPS — the classic open-proxy abuse — are refused.
+        for port in [80u16, 443, 22, 9050] {
+            let begin = Begin::new("example.com", port, 0u32).unwrap();
+            assert!(!port_is_styx(begin.port()), "port {port} must be refused");
         }
     }
 }
