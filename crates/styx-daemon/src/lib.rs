@@ -17,6 +17,7 @@
 
 pub mod framed;
 pub mod invite;
+pub mod ipc;
 #[cfg(feature = "tor")]
 pub mod onion;
 pub mod session;

@@ -13,6 +13,16 @@ styx-ipc = { path = "../styx-ipc" }
 tokio = { version = "1", features = ["net", "io-util", "rt", "macros"] }
 rand_core = "0.10.1"
 
+# Windows named-pipe ACL: lock the IPC pipe to the current user's SID. Unix
+# uses filesystem permissions (no extra dep). Windows-only.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
+
 # Tor onion transport (SPEC §9.3). Heavy + needs live network, so it is
 # off by default: the hermetic TCP transport + e2e test stay the fast path.
 arti-client = { version = "0.39", optional = true, default-features = false, features = [
