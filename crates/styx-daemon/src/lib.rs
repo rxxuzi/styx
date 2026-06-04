@@ -22,12 +22,14 @@ pub mod node;
 #[cfg(feature = "tor")]
 pub mod onion;
 pub mod paths;
+pub mod relay;
 pub mod session;
 pub mod transport;
 
 pub use framed::{FramedError, FramedStream};
 pub use invite::{Invite, InviteError};
 pub use node::{serve, Node};
+pub use relay::{serve_relay, Relay};
 pub use session::{run_initiator, run_responder, BootstrapError, RATCHET_AD};
 pub use transport::{ByteStream, Listener, TcpListenerIncoming, TcpTransport, Transport};
 

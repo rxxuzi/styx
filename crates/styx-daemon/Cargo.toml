@@ -27,6 +27,7 @@ rand_chacha = "0.10.0"
 getrandom = "0.2"
 blake3 = "1"
 directories = "6"
+serde = { version = "1", features = ["derive"] }
 
 # Unix daemonize (double-fork + setsid). Windows detaches via the parent's
 # process creation flags instead, so no extra dep there.
