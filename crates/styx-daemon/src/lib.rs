@@ -16,12 +16,14 @@
 //! drops into [`session`] with no change to it or to `styx-proto`.
 
 pub mod framed;
+pub mod invite;
 #[cfg(feature = "tor")]
 pub mod onion;
 pub mod session;
 pub mod transport;
 
 pub use framed::{FramedError, FramedStream};
+pub use invite::{Invite, InviteError};
 pub use session::{run_initiator, run_responder, BootstrapError, RATCHET_AD};
 pub use transport::{ByteStream, Listener, TcpListenerIncoming, TcpTransport, Transport};
 
