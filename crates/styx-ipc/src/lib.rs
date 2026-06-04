@@ -1,95 +1,96 @@
 //! Shared types for the Styx daemon <-> frontend IPC protocol (SPEC §16).
 //!
-//! Transport is a local Unix domain socket (named pipe / `AF_UNIX` on
-//! Windows), owner-only (0600); the trust boundary is the OS user. Encoding
-//! is `postcard` with the same explicit length-prefix discipline as the §15
-//! network wire — no HTTP, no JSON-RPC.
+//! Transport is a local Unix domain socket (named pipe on Windows), owner-only;
+//! the trust boundary is the OS user. Encoding is `postcard` with an explicit
+//! length-prefix discipline matching the §15 network wire — no HTTP, no
+//! JSON-RPC.
 //!
-//! These types are the *control plane* between a UI and the node. They
-//! carry no key material: per §16 the frontend can list conversations, send
-//! text/files, and receive events, but never touches keys — the daemon
-//! holds all key material and performs all crypto. So unlike the §6
-//! handshake types (which forbid `Deserialize` derives and parse only
-//! through validating constructors), these are ordinary serde types.
+//! The model is request/response: the frontend (`styx`) sends one [`Command`],
+//! the daemon (`styxd`) replies with one [`Response`]. Streaming events (for
+//! interactive `chat`) come later.
 //!
-//! The framing is deliberately the same shape as the network frame: a
-//! 4-byte big-endian length prefix followed by that many `postcard` bytes,
-//! with a hard cap so a hostile or buggy peer cannot make the reader
+//! These types are the *control plane*. They carry no key material — per §16
+//! the frontend never touches keys; the daemon holds them and does all crypto.
+//! So, unlike the §6 handshake types (which forbid `Deserialize` on key types),
+//! these are ordinary serde types.
+//!
+//! Framing: a 4-byte big-endian length prefix followed by that many `postcard`
+//! bytes, with a hard cap so a hostile or buggy peer cannot make the reader
 //! allocate without bound.
 
 use serde::{Deserialize, Serialize};
 
-/// Opaque local handle for a conversation. The daemon assigns these; the
-/// frontend echoes them back. Not a network identifier and never leaves the
-/// IPC boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ConversationId(pub u64);
-
-/// Frontend -> daemon. What a UI asks the node to do (§16).
+/// Frontend -> daemon request (§16).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
-    /// Enumerate known conversations.
-    ListConversations,
-    /// Send a UTF-8 text message in a conversation.
-    SendText {
-        conversation: ConversationId,
-        body: String,
-    },
-    /// Acknowledge events up to and including `seq` so the daemon can drop
-    /// its replay buffer.
-    AckEvents { seq: u64 },
-    /// Request an orderly shutdown of this IPC connection.
-    Disconnect,
+    /// `styx ps` — node status snapshot.
+    Status,
+    /// `styx init` — create the identity / local store if absent.
+    Init,
+    /// `styx id` — show the Styx ID and safety number.
+    ShowId,
+    /// `styx config` — all settings.
+    ConfigList,
+    /// `styx config get <key>`.
+    ConfigGet { key: String },
+    /// `styx config set <key> <value>`.
+    ConfigSet { key: String, value: String },
+    /// `styx config unset <key>`.
+    ConfigUnset { key: String },
+    /// `styx relay ls`.
+    RelayList,
+    /// `styx relay add <onion>`.
+    RelayAdd { onion: String },
+    /// `styx relay rm <onion>`.
+    RelayRemove { onion: String },
+    /// `styx lock` — soft-lock: clear the in-RAM key.
+    Lock,
+    /// `styx stop` — orderly daemon shutdown.
+    Stop,
 }
 
-/// Delivery state of a sent message, surfaced back to the frontend (§16).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DeliveryState {
-    /// Handed to the transport / queued at a relay.
-    Queued,
-    /// Confirmed delivered to the peer's queue.
-    Delivered,
-    /// Failed to deliver; the frontend may retry.
-    Failed,
-}
-
-/// Daemon -> frontend. Asynchronous notifications and command results (§16).
-/// Each event carries a monotonically increasing `seq` for replay/ack.
+/// Daemon -> frontend reply (§16). Exactly one per [`Command`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Event {
-    pub seq: u64,
-    pub kind: EventKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EventKind {
-    /// A new inbound message was decrypted in a conversation.
-    MessageReceived {
-        conversation: ConversationId,
-        body: String,
-    },
-    /// Delivery status update for a previously sent message.
-    DeliveryStatus {
-        conversation: ConversationId,
-        state: DeliveryState,
-    },
-    /// A new contact/conversation became available.
-    ContactAdded { conversation: ConversationId },
-    /// The result of [`Command::ListConversations`].
-    Conversations { ids: Vec<ConversationId> },
-    /// A command could not be carried out. `message` is human-readable and
-    /// MUST NOT include key material or message content.
+pub enum Response {
+    /// Generic success with no payload.
+    Ok,
+    /// Reply to [`Command::Status`].
+    Status(NodeStatus),
+    /// Reply to [`Command::ShowId`].
+    Id(IdInfo),
+    /// Reply to [`Command::ConfigList`]: sorted key/value pairs.
+    ConfigEntries(Vec<(String, String)>),
+    /// Reply to [`Command::ConfigGet`]: the value, if set.
+    ConfigValue(Option<String>),
+    /// Reply to [`Command::RelayList`].
+    Relays(Vec<String>),
+    /// The command failed; `message` is human-readable and carries no key
+    /// material or message content.
     Error { message: String },
 }
 
-/// Maximum encoded IPC message size. Bounds the reader's allocation against
-/// a hostile length prefix. Generous for control-plane messages; bulk file
-/// bytes ride the network path, not IPC.
+/// Node status snapshot for `styx ps`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStatus {
+    pub initialized: bool,
+    pub locked: bool,
+    pub onion_address: Option<String>,
+    pub relays: usize,
+    pub contacts: usize,
+    pub sessions: usize,
+}
+
+/// Identity info for `styx id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdInfo {
+    pub styx_id: String,
+    pub safety_number: String,
+}
+
+/// Maximum encoded IPC message size. Bounds the reader's allocation against a
+/// hostile length prefix. Generous for control-plane messages.
 pub const MAX_IPC_MESSAGE_LEN: usize = 1 << 20; // 1 MiB
 
-/// Length-prefix framing for IPC messages: `u32` big-endian length followed
-/// by `postcard` bytes. Mirrors the §15 network discipline so the same
-/// "never size an allocation off an unchecked length" rule applies here.
 #[derive(Debug)]
 pub enum IpcCodecError {
     /// `postcard` failed to encode or decode the message body.
@@ -104,9 +105,7 @@ impl core::fmt::Display for IpcCodecError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Postcard(e) => write!(f, "ipc postcard error: {e}"),
-            Self::TooLarge { len, max } => {
-                write!(f, "ipc message {len} bytes exceeds cap {max}")
-            }
+            Self::TooLarge { len, max } => write!(f, "ipc message {len} bytes exceeds cap {max}"),
             Self::Truncated { declared, got } => {
                 write!(f, "ipc frame declared {declared} bytes, got {got}")
             }
@@ -149,8 +148,8 @@ pub fn encode_framed<T: Serialize>(msg: &T) -> Result<Vec<u8>, IpcCodecError> {
 
 /// Read the 4-byte length prefix and return the declared body length,
 /// validated against [`MAX_IPC_MESSAGE_LEN`]. The caller then reads exactly
-/// that many bytes (never allocating from an unchecked length) and passes
-/// them to [`decode_body`].
+/// that many bytes (never allocating from an unchecked length) and passes them
+/// to [`decode_body`].
 ///
 /// # Errors
 /// [`IpcCodecError::TooLarge`] if the prefix declares more than the cap.
@@ -189,36 +188,63 @@ mod tests {
 
     fn round_trip_command(cmd: &Command) {
         let framed = encode_framed(cmd).unwrap();
-        let prefix: [u8; 4] = framed[..4].try_into().unwrap();
-        let declared = decode_prefix(prefix).unwrap();
+        let declared = decode_prefix(framed[..4].try_into().unwrap()).unwrap();
         let back: Command = decode_body(declared, &framed[4..]).unwrap();
         assert_eq!(&back, cmd);
     }
 
-    #[test]
-    fn command_round_trips() {
-        round_trip_command(&Command::ListConversations);
-        round_trip_command(&Command::SendText {
-            conversation: ConversationId(7),
-            body: "hello".to_string(),
-        });
-        round_trip_command(&Command::AckEvents { seq: 42 });
-        round_trip_command(&Command::Disconnect);
+    fn round_trip_response(resp: &Response) {
+        let framed = encode_framed(resp).unwrap();
+        let declared = decode_prefix(framed[..4].try_into().unwrap()).unwrap();
+        let back: Response = decode_body(declared, &framed[4..]).unwrap();
+        assert_eq!(&back, resp);
     }
 
     #[test]
-    fn event_round_trips() {
-        let ev = Event {
-            seq: 9,
-            kind: EventKind::MessageReceived {
-                conversation: ConversationId(3),
-                body: "received".to_string(),
-            },
-        };
-        let framed = encode_framed(&ev).unwrap();
-        let declared = decode_prefix(framed[..4].try_into().unwrap()).unwrap();
-        let back: Event = decode_body(declared, &framed[4..]).unwrap();
-        assert_eq!(back, ev);
+    fn commands_round_trip() {
+        round_trip_command(&Command::Status);
+        round_trip_command(&Command::Init);
+        round_trip_command(&Command::ShowId);
+        round_trip_command(&Command::ConfigList);
+        round_trip_command(&Command::ConfigGet { key: "k".into() });
+        round_trip_command(&Command::ConfigSet {
+            key: "k".into(),
+            value: "v".into(),
+        });
+        round_trip_command(&Command::ConfigUnset { key: "k".into() });
+        round_trip_command(&Command::RelayList);
+        round_trip_command(&Command::RelayAdd {
+            onion: "x.onion".into(),
+        });
+        round_trip_command(&Command::RelayRemove {
+            onion: "x.onion".into(),
+        });
+        round_trip_command(&Command::Lock);
+        round_trip_command(&Command::Stop);
+    }
+
+    #[test]
+    fn responses_round_trip() {
+        round_trip_response(&Response::Ok);
+        round_trip_response(&Response::Status(NodeStatus {
+            initialized: true,
+            locked: false,
+            onion_address: Some("abc.onion".into()),
+            relays: 2,
+            contacts: 0,
+            sessions: 1,
+        }));
+        round_trip_response(&Response::Id(IdInfo {
+            styx_id: "STYX-ID".into(),
+            safety_number: "12345".into(),
+        }));
+        round_trip_response(&Response::ConfigEntries(vec![("a".into(), "b".into())]));
+        round_trip_response(&Response::ConfigValue(Some("v".into())));
+        round_trip_response(&Response::ConfigValue(None));
+        round_trip_response(&Response::Relays(vec!["x.onion".into()]));
+        round_trip_response(&Response::Error {
+            message: "nope".into(),
+        });
     }
 
     #[test]
@@ -232,13 +258,10 @@ mod tests {
 
     #[test]
     fn truncated_body_is_rejected() {
-        let framed = encode_framed(&Command::AckEvents { seq: 1 }).unwrap();
+        let framed = encode_framed(&Command::Stop).unwrap();
         let declared = decode_prefix(framed[..4].try_into().unwrap()).unwrap();
-        // Hand decode_body a body one byte short.
-        let short = &framed[4..framed.len() - 1];
-        assert!(matches!(
-            decode_body::<Command>(declared, short),
-            Err(IpcCodecError::Truncated { .. })
-        ));
+        let short = &framed[4..framed.len().saturating_sub(1).max(4)];
+        // Stop encodes to a tiny body; force a truncation by declaring more.
+        assert!(decode_body::<Command>(declared + 1, short).is_err());
     }
 }

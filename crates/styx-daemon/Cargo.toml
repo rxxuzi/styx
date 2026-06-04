@@ -7,11 +7,31 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[[bin]]
+name = "styxd"
+path = "src/main.rs"
+
 [dependencies]
 styx-proto = { path = "../styx-proto" }
 styx-ipc = { path = "../styx-ipc" }
-tokio = { version = "1", features = ["net", "io-util", "rt", "macros"] }
+tokio = { version = "1", features = [
+    "net",
+    "io-util",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "macros",
+] }
 rand_core = "0.10.1"
+rand_chacha = "0.10.0"
+getrandom = "0.2"
+blake3 = "1"
+directories = "6"
+
+# Unix daemonize (double-fork + setsid). Windows detaches via the parent's
+# process creation flags instead, so no extra dep there.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # Windows named-pipe ACL: lock the IPC pipe to the current user's SID. Unix
 # uses filesystem permissions (no extra dep). Windows-only.
@@ -51,9 +71,6 @@ tor = [
     "dep:futures",
     "dep:rusqlite",
 ]
-
-[dev-dependencies]
-rand_chacha = "0.10.0"
 
 [lints]
 workspace = true

@@ -22,7 +22,7 @@
 
 use std::io;
 
-use styx_ipc::{decode_body, decode_prefix, encode_framed, Command, Event, IpcCodecError};
+use styx_ipc::{decode_body, decode_prefix, encode_framed, Command, IpcCodecError, Response};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 #[derive(Debug)]
@@ -75,11 +75,11 @@ pub async fn read_command<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Comman
     Ok(decode_body(body.len(), &body)?)
 }
 
-/// Read one [`Event`] from the daemon.
+/// Read one [`Response`] from the daemon.
 ///
 /// # Errors
 /// I/O failure (including clean EOF), or a malformed / oversized frame.
-pub async fn read_event<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Event, IpcError> {
+pub async fn read_response<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Response, IpcError> {
     let body = read_prefixed(stream).await?;
     Ok(decode_body(body.len(), &body)?)
 }
@@ -98,15 +98,15 @@ pub async fn write_command<S: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Write an [`Event`] to a frontend.
+/// Write a [`Response`] to a frontend.
 ///
 /// # Errors
 /// Encode failure (too large) or an I/O write/flush failure.
-pub async fn write_event<S: AsyncWrite + Unpin>(
+pub async fn write_response<S: AsyncWrite + Unpin>(
     stream: &mut S,
-    event: &Event,
+    response: &Response,
 ) -> Result<(), IpcError> {
-    let framed = encode_framed(event)?;
+    let framed = encode_framed(response)?;
     stream.write_all(&framed).await?;
     stream.flush().await?;
     Ok(())
@@ -118,27 +118,13 @@ pub async fn write_event<S: AsyncWrite + Unpin>(
 mod imp {
     use std::io;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use tokio::net::{UnixListener, UnixStream};
 
     /// Connected stream type on both server and client sides.
     pub type ServerStream = UnixStream;
     pub type ClientStream = UnixStream;
-
-    /// Default socket path: `$XDG_RUNTIME_DIR/styx/styxd.sock`, else
-    /// `$HOME/.styx/styxd.sock`. The parent dir is locked to `0700`.
-    #[must_use]
-    pub fn default_endpoint() -> String {
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".styx")))
-            .unwrap_or_else(|| PathBuf::from("/tmp/styx"));
-        base.join("styx")
-            .join("styxd.sock")
-            .to_string_lossy()
-            .into_owned()
-    }
 
     /// Listener bound to a user-private Unix socket.
     pub struct Listener {
@@ -199,16 +185,6 @@ mod imp {
 
     pub type ServerStream = NamedPipeServer;
     pub type ClientStream = NamedPipeClient;
-
-    /// Default pipe name, namespaced by username so concurrent users don't
-    /// collide: `\\.\pipe\styxd-<user>`.
-    #[must_use]
-    pub fn default_endpoint() -> String {
-        let user = std::env::var("USERNAME").unwrap_or_else(|_| "default".to_string());
-        // Sanitize: pipe names cannot contain backslashes beyond the prefix.
-        let user: String = user.chars().filter(|c| *c != '\\').collect();
-        format!(r"\\.\pipe\styxd-{user}")
-    }
 
     /// Listener over a current-user-only named pipe. Holds one pre-created
     /// server instance ready to accept, plus the security descriptor reused
@@ -443,12 +419,12 @@ mod win_security {
     }
 }
 
-pub use imp::{connect, default_endpoint, ClientStream, Listener, ServerStream};
+pub use imp::{connect, ClientStream, Listener, ServerStream};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use styx_ipc::{ConversationId, EventKind};
+    use styx_ipc::NodeStatus;
 
     // A fresh, unique endpoint per test run so parallel tests don't collide.
     fn unique_endpoint(tag: &str) -> String {
@@ -467,8 +443,8 @@ mod tests {
         }
     }
 
-    // Round-trip a Command -> Event over the real secured endpoint (named pipe
-    // on Windows with the current-user DACL; Unix socket 0600 elsewhere).
+    // Round-trip a Command -> Response over the real secured endpoint (named
+    // pipe on Windows with the current-user DACL; Unix socket 0600 elsewhere).
     #[tokio::test]
     async fn ipc_round_trip_over_secured_endpoint() {
         let endpoint = unique_endpoint("rt");
@@ -477,47 +453,26 @@ mod tests {
         let server = async {
             let mut stream = listener.accept().await.unwrap();
             let cmd = read_command(&mut stream).await.unwrap();
-            assert_eq!(
-                cmd,
-                Command::SendText {
-                    conversation: ConversationId(1),
-                    body: "ping".to_string(),
-                }
-            );
-            let ev = Event {
-                seq: 1,
-                kind: EventKind::DeliveryStatus {
-                    conversation: ConversationId(1),
-                    state: styx_ipc::DeliveryState::Queued,
-                },
-            };
-            write_event(&mut stream, &ev).await.unwrap();
+            assert_eq!(cmd, Command::Status);
+            let resp = Response::Status(NodeStatus {
+                initialized: true,
+                locked: false,
+                onion_address: None,
+                relays: 0,
+                contacts: 0,
+                sessions: 0,
+            });
+            write_response(&mut stream, &resp).await.unwrap();
         };
 
         let client = async {
-            // Small retry: on Windows the next instance is created in accept();
-            // the first instance exists from bind(), so connect should succeed.
+            // The first pipe instance exists from bind(), so connect succeeds.
             let mut stream = connect(&endpoint).await.unwrap();
-            write_command(
-                &mut stream,
-                &Command::SendText {
-                    conversation: ConversationId(1),
-                    body: "ping".to_string(),
-                },
-            )
-            .await
-            .unwrap();
-            let ev = read_event(&mut stream).await.unwrap();
-            assert_eq!(ev.seq, 1);
+            write_command(&mut stream, &Command::Status).await.unwrap();
+            let resp = read_response(&mut stream).await.unwrap();
+            assert!(matches!(resp, Response::Status(_)));
         };
 
         tokio::join!(server, client);
-    }
-
-    // The default endpoint is non-empty and user-namespaced.
-    #[test]
-    fn default_endpoint_is_set() {
-        let ep = default_endpoint();
-        assert!(!ep.is_empty());
     }
 }

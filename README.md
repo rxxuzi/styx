@@ -1,5 +1,7 @@
 # Styx
 
+Say anything. Leave nothing.
+
 Anonymous, metadata-resistant, end-to-end encrypted chat over Tor onion services.
 
 > ⚠️ **EXPERIMENTAL — NOT AUDITED — DO NOT RELY ON THIS FOR YOUR SAFETY.**

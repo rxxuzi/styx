@@ -1,71 +1,386 @@
-//! Styx CLI.
+//! `styx` — the Styx command-line frontend (SPEC §16, surface per docs/cli.md).
 //!
-//! `styx demo [TEXT]` runs the bring-up milestone end to end on the local
-//! machine: it spins up two in-process endpoints — "Alice" (initiator) and
-//! "Bob" (responder) — connected over a localhost TCP transport, runs a
-//! full hybrid X3DH handshake and Double Ratchet, and ships one encrypted
-//! message from Alice to Bob. It proves the whole `styx-proto` stack
-//! connects and works over a real transport, with no Tor in the loop.
-//!
-//! Real randomness comes from the OS (seeding a `ChaCha20` CSPRNG); the
-//! handshake and ratchet themselves are the audited `styx-proto` code.
+//! `styx` holds no keys; it talks to the `styxd` daemon over the user-locked
+//! IPC channel. Commands that need the daemon start it on request. Plaintext
+//! message content is never written to disk or logs.
+
+use std::io::{IsTerminal, Read, Write};
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
 
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 
+use styx_daemon::ipc::{connect, read_response, write_command};
+use styx_daemon::paths::{config_file, default_ipc_endpoint};
 use styx_daemon::{
     run_initiator, run_responder, Listener, TcpListenerIncoming, TcpTransport, Transport,
 };
+use styx_ipc::{Command as IpcCommand, NodeStatus, Response};
 use styx_proto::keys::{IdentityKey, OneTimePrekey, PqPrekey, PrekeyBundle, SignedPrekey};
 
-/// Seed a `ChaCha20` CSPRNG from the operating system's entropy source.
+#[derive(Parser)]
+#[command(name = "styx", version, about = "Anonymous, ephemeral chat over Tor")]
+struct Cli {
+    /// Machine-readable output.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Daemon socket / pipe endpoint (overrides the default).
+    #[arg(long, global = true)]
+    socket: Option<String>,
+    /// Verbose output.
+    #[arg(short, long, global = true)]
+    verbose: bool,
+    /// Quiet output.
+    #[arg(short, long, global = true)]
+    quiet: bool,
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Stop the daemon gracefully.
+    Stop,
+    /// Active sessions, contacts, onion address, relay state.
+    Ps,
+    /// First run — create your identity and local store.
+    Init,
+    /// Show your Styx ID and safety number.
+    Id,
+    /// Generate an invite to hand someone out of band.
+    Invite,
+    /// Add a contact from their invite.
+    Add { invite: String },
+    /// List contacts.
+    Ls,
+    /// Set or change a local petname.
+    Name { contact: String, petname: String },
+    /// Show / compare the safety number.
+    Verify { contact: String },
+    /// Remove a contact.
+    Rm { contact: String },
+    /// Interactive session (TTY only).
+    Chat { contact: String },
+    /// One-shot text (reads stdin if no text given).
+    Msg {
+        contact: String,
+        text: Option<String>,
+    },
+    /// Send a file.
+    Send { contact: String, file: PathBuf },
+    /// Download a received file.
+    Get {
+        file_ref: String,
+        out: Option<PathBuf>,
+    },
+    /// Manage relays.
+    Relay {
+        #[command(subcommand)]
+        cmd: RelayCmd,
+    },
+    /// Show or change settings.
+    Config {
+        #[command(subcommand)]
+        cmd: Option<ConfigCmd>,
+    },
+    /// Soft lock — clear the in-RAM key.
+    Lock,
+    /// Kill switch — crypto-shred everything (irreversible).
+    Burn {
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Print the version.
+    Version,
+    /// Shell completions.
+    Completions { shell: String },
+    /// Bring-up demo over localhost TCP (no Tor).
+    Demo { text: Option<String> },
+    /// Bring-up demo over a real Tor onion service.
+    DemoTor { text: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum RelayCmd {
+    /// List configured relays.
+    Ls,
+    /// Add a relay.
+    Add { onion: String },
+    /// Remove a relay.
+    Rm { onion: String },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Get one setting.
+    Get { key: String },
+    /// Set one setting.
+    Set { key: String, value: String },
+    /// Open the config in $EDITOR.
+    Edit,
+    /// Clear one setting.
+    Unset { key: String },
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let endpoint = cli.socket.clone().unwrap_or_else(default_ipc_endpoint);
+    if let Err(e) = run(cli, endpoint).await {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+type CliResult = Result<(), Box<dyn std::error::Error>>;
+
+#[allow(clippy::too_many_lines)]
+async fn run(cli: Cli, endpoint: String) -> CliResult {
+    match cli.command {
+        // ---- wired to the daemon ----
+        Cmd::Ps => daemon_call(&endpoint, IpcCommand::Status, cli.json).await,
+        Cmd::Init => daemon_call(&endpoint, IpcCommand::Init, cli.json).await,
+        Cmd::Id => daemon_call(&endpoint, IpcCommand::ShowId, cli.json).await,
+        Cmd::Lock => daemon_call(&endpoint, IpcCommand::Lock, cli.json).await,
+        Cmd::Stop => daemon_call(&endpoint, IpcCommand::Stop, cli.json).await,
+        Cmd::Relay { cmd } => {
+            let command = match cmd {
+                RelayCmd::Ls => IpcCommand::RelayList,
+                RelayCmd::Add { onion } => IpcCommand::RelayAdd { onion },
+                RelayCmd::Rm { onion } => IpcCommand::RelayRemove { onion },
+            };
+            daemon_call(&endpoint, command, cli.json).await
+        }
+        Cmd::Config { cmd } => match cmd {
+            None => daemon_call(&endpoint, IpcCommand::ConfigList, cli.json).await,
+            Some(ConfigCmd::Get { key }) => {
+                daemon_call(&endpoint, IpcCommand::ConfigGet { key }, cli.json).await
+            }
+            Some(ConfigCmd::Set { key, value }) => {
+                daemon_call(&endpoint, IpcCommand::ConfigSet { key, value }, cli.json).await
+            }
+            Some(ConfigCmd::Unset { key }) => {
+                daemon_call(&endpoint, IpcCommand::ConfigUnset { key }, cli.json).await
+            }
+            Some(ConfigCmd::Edit) => {
+                let path = config_file()
+                    .map_or_else(|| "<unknown>".to_string(), |p| p.display().to_string());
+                not_yet(&format!(
+                    "file-backed config (config is daemon-held for now; path would be {path})"
+                ));
+                Ok(())
+            }
+        },
+
+        // ---- local handling ----
+        Cmd::Version => {
+            println!("styx {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Cmd::Chat { contact: _ } => {
+            if std::io::stdin().is_terminal() {
+                not_yet("interactive chat UI");
+            } else {
+                eprintln!(
+                    "`styx chat` is interactive (TTY only); pipe input to `styx msg` instead"
+                );
+                std::process::exit(2);
+            }
+            Ok(())
+        }
+        Cmd::Msg { contact, text } => {
+            let body = match text {
+                Some(t) => t,
+                None => read_stdin_text()?,
+            };
+            // Input handling works; delivery itself awaits the relay slice.
+            not_yet(&format!(
+                "message delivery to {contact} ({} bytes ready; needs relay queues)",
+                body.len()
+            ));
+            Ok(())
+        }
+
+        // ---- not yet implemented (clean message) ----
+        Cmd::Invite => not_yet_ok("invite generation"),
+        Cmd::Add { .. } => not_yet_ok("adding a contact from an invite"),
+        Cmd::Ls => not_yet_ok("contact list"),
+        Cmd::Name { .. } => not_yet_ok("petnames"),
+        Cmd::Verify { .. } => not_yet_ok("safety-number verification"),
+        Cmd::Rm { .. } => not_yet_ok("removing a contact"),
+        Cmd::Send { .. } => not_yet_ok("file send"),
+        Cmd::Get { .. } => not_yet_ok("file download"),
+        Cmd::Burn { .. } => not_yet_ok("burn (crypto-shred)"),
+        Cmd::Completions { .. } => not_yet_ok("shell completions"),
+
+        // ---- dev demos (real proto stack) ----
+        Cmd::Demo { text } => run_demo(text.unwrap_or_else(|| "hello from styx".into()).as_bytes())
+            .await
+            .map_err(|e| e as Box<dyn std::error::Error>),
+        Cmd::DemoTor { text } => {
+            run_demo_tor(text.unwrap_or_else(|| "hello over tor".into()).as_bytes()).await
+        }
+    }
+}
+
+fn not_yet(what: &str) {
+    println!("not yet: {what}");
+}
+
+#[allow(clippy::unnecessary_wraps)] // returns CliResult to slot into the dispatch
+fn not_yet_ok(what: &str) -> CliResult {
+    not_yet(what);
+    Ok(())
+}
+
+fn read_stdin_text() -> Result<String, std::io::Error> {
+    let mut buf = String::new();
+    std::io::stdin().read_to_string(&mut buf)?;
+    Ok(buf.trim_end_matches(['\n', '\r']).to_string())
+}
+
+// ---- daemon IPC ----
+
+/// Send one command to the daemon (starting it on request) and print the reply.
+async fn daemon_call(endpoint: &str, command: IpcCommand, json: bool) -> CliResult {
+    let mut stream = ensure_daemon(endpoint).await?;
+    write_command(&mut stream, &command).await?;
+    let response = read_response(&mut stream).await?;
+    print_response(&response, json)?;
+    if matches!(response, Response::Error { .. }) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Connect to the daemon, offering to start it if it is not running.
+async fn ensure_daemon(
+    endpoint: &str,
+) -> Result<styx_daemon::ipc::ClientStream, Box<dyn std::error::Error>> {
+    if let Ok(stream) = connect(endpoint).await {
+        return Ok(stream);
+    }
+    if !prompt_start_daemon()? {
+        return Err("styxd is not running".into());
+    }
+    spawn_daemon(endpoint)?;
+    // Poll for the daemon to come up (bootstrap is local + fast).
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if let Ok(stream) = connect(endpoint).await {
+            return Ok(stream);
+        }
+    }
+    Err("styxd did not come up in time".into())
+}
+
+fn prompt_start_daemon() -> Result<bool, std::io::Error> {
+    eprint!("styxd is not running. Start it? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+}
+
+/// Spawn `styxd --detach` next to this binary, as a detached background
+/// process. On Windows the OS detaches it via creation flags; on Unix `styxd`
+/// double-forks itself.
+fn spawn_daemon(endpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let styxd = styxd_path()?;
+    let mut cmd = std::process::Command::new(styxd);
+    cmd.arg("--detach").arg("--socket").arg(endpoint);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS (0x8) | CREATE_NO_WINDOW (0x0800_0000): no console,
+        // survives the parent.
+        cmd.creation_flags(0x0000_0008 | 0x0800_0000);
+    }
+
+    cmd.spawn()?;
+    Ok(())
+}
+
+/// Locate the `styxd` binary sitting beside this `styx` binary.
+fn styxd_path() -> Result<PathBuf, std::io::Error> {
+    let mut path = std::env::current_exe()?;
+    path.pop();
+    let name = if cfg!(windows) { "styxd.exe" } else { "styxd" };
+    path.push(name);
+    Ok(path)
+}
+
+fn print_response(response: &Response, json: bool) -> CliResult {
+    if json {
+        println!("{}", serde_json::to_string(response)?);
+        return Ok(());
+    }
+    match response {
+        Response::Ok => {}
+        Response::Status(s) => print_status(s),
+        Response::Id(info) => {
+            println!("Styx ID:       {}", info.styx_id);
+            println!("Safety number: {}", info.safety_number);
+        }
+        Response::ConfigEntries(entries) => {
+            if entries.is_empty() {
+                println!("(no settings)");
+            }
+            for (k, v) in entries {
+                println!("{k} = {v}");
+            }
+        }
+        Response::ConfigValue(value) => match value {
+            Some(v) => println!("{v}"),
+            None => println!("(unset)"),
+        },
+        Response::Relays(relays) => {
+            if relays.is_empty() {
+                println!("(no relays)");
+            }
+            for r in relays {
+                println!("{r}");
+            }
+        }
+        Response::Error { message } => eprintln!("error: {message}"),
+    }
+    Ok(())
+}
+
+fn print_status(s: &NodeStatus) {
+    println!("initialized: {}", s.initialized);
+    println!("locked:      {}", s.locked);
+    println!(
+        "onion:       {}",
+        s.onion_address.as_deref().unwrap_or("(none)")
+    );
+    println!("relays:      {}", s.relays);
+    println!("contacts:    {}", s.contacts);
+    println!("sessions:    {}", s.sessions);
+}
+
+// ---- dev demos (the real proto stack over a transport) ----
+
+/// Seed a `ChaCha20` CSPRNG from the OS entropy source.
 fn os_rng() -> ChaCha20Rng {
     let mut seed = [0u8; 32];
     getrandom::getrandom(&mut seed).expect("OS entropy source unavailable");
     ChaCha20Rng::from_seed(seed)
 }
 
-#[tokio::main]
-async fn main() {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("demo") => {
-            let text = args.next().unwrap_or_else(|| "hello from styx".to_string());
-            if let Err(e) = run_demo(text.as_bytes()).await {
-                eprintln!("demo failed: {e}");
-                std::process::exit(1);
-            }
-        }
-        Some("demo-tor") => {
-            let text = args.next().unwrap_or_else(|| "hello over tor".to_string());
-            if let Err(e) = run_demo_tor(text.as_bytes()).await {
-                eprintln!("demo-tor failed: {e}");
-                std::process::exit(1);
-            }
-        }
-        Some(other) => {
-            eprintln!("unknown command: {other}");
-            eprintln!("usage: styx (demo | demo-tor) [TEXT]");
-            std::process::exit(2);
-        }
-        None => {
-            eprintln!("usage: styx (demo | demo-tor) [TEXT]");
-            std::process::exit(2);
-        }
-    }
-}
-
-/// Run the two-endpoint bring-up demo over a localhost TCP transport.
-async fn run_demo(message: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-    // Long-term identities. In the real product these are exchanged out of
-    // band via the §11 invite; here we mint both locally.
+/// End-to-end bring-up over a localhost TCP transport.
+async fn run_demo(message: &[u8]) -> CliResult {
     let mut setup = os_rng();
     let alice_id = IdentityKey::generate(&mut setup);
     let bob_id = IdentityKey::generate(&mut setup);
     let alice_pub = alice_id.public();
     let bob_pub = bob_id.public();
-
-    // Bob's prekeys and his published bundle.
     let bob_spk = SignedPrekey::generate(&mut setup);
     let bob_pqpk = PqPrekey::generate(&mut setup);
     let bob_otp = OneTimePrekey::generate(&mut setup);
@@ -96,7 +411,6 @@ async fn run_demo(message: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(Box::<dyn std::error::Error>::from)
     };
-
     let initiator = async {
         let mut r = os_rng();
         let stream = TcpTransport.dial(&addr).await?;
@@ -109,32 +423,26 @@ async fn run_demo(message: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     let (received, sent) = tokio::join!(responder, initiator);
     sent?;
     let plaintext = received?;
+    report_demo(message, &plaintext, "real transport")
+}
 
-    println!(
-        "[alice] sent ({} bytes, sealed in one 4096-byte frame)",
-        message.len()
-    );
-    match std::str::from_utf8(&plaintext) {
+fn report_demo(message: &[u8], plaintext: &[u8], label: &str) -> CliResult {
+    match std::str::from_utf8(plaintext) {
         Ok(s) => println!("[bob]   decrypted: {s:?}"),
         Err(_) => println!("[bob]   decrypted {} bytes (non-UTF-8)", plaintext.len()),
     }
     if plaintext == message {
-        println!(
-            "[ok] end-to-end: plaintext matches. Full proto stack works over a real transport."
-        );
+        println!("[ok] end-to-end: plaintext matches. Full proto stack works over {label}.");
         Ok(())
     } else {
         Err("plaintext mismatch".into())
     }
 }
 
-/// The same bring-up over a real Tor onion service: bootstrap Arti, launch an
-/// onion service, and connect to it over Tor (self-rendezvous), running the
-/// full X3DH + Double Ratchet across that stream. Proves the onion transport
-/// satisfies the same `Transport`/`Listener` traits — proto and session
-/// unchanged. Slow and network-dependent; fails closed.
+/// The same bring-up over a real Tor onion service (self-rendezvous). Slow and
+/// network-dependent; fails closed.
 #[cfg(feature = "tor")]
-async fn run_demo_tor(message: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_demo_tor(message: &[u8]) -> CliResult {
     use styx_daemon::{OnionListener, OnionTransport};
 
     println!("[tor] bootstrapping Arti onto the Tor network (can take tens of seconds)...");
@@ -145,7 +453,6 @@ async fn run_demo_tor(message: &[u8]) -> Result<(), Box<dyn std::error::Error>> 
     println!("[tor] onion service address: {addr}");
     println!("[tor] publishing descriptor + rendezvous — this can take a minute...");
 
-    // Identities (out-of-band-trusted both ways for this self-contained demo).
     let mut setup = os_rng();
     let alice_id = IdentityKey::generate(&mut setup);
     let bob_id = IdentityKey::generate(&mut setup);
@@ -177,10 +484,9 @@ async fn run_demo_tor(message: &[u8]) -> Result<(), Box<dyn std::error::Error>> 
         .await
         .map_err(Box::<dyn std::error::Error>::from)
     };
-
     let initiator = async {
         let mut r = os_rng();
-        let stream = transport.dial(&addr).await?; // self-connect over Tor
+        let stream = transport.dial(&addr).await?;
         println!("[alice] onion stream established; running hybrid X3DH + Double Ratchet");
         run_initiator(stream, &mut r, &alice_id, &bob_pub, message)
             .await
@@ -190,24 +496,12 @@ async fn run_demo_tor(message: &[u8]) -> Result<(), Box<dyn std::error::Error>> 
     let (received, sent) = tokio::join!(responder, initiator);
     sent?;
     let plaintext = received?;
-
-    match std::str::from_utf8(&plaintext) {
-        Ok(s) => println!("[bob]   decrypted over Tor: {s:?}"),
-        Err(_) => println!("[bob]   decrypted {} bytes (non-UTF-8)", plaintext.len()),
-    }
-    if plaintext == message {
-        println!("[ok] end-to-end over Tor onion service: plaintext matches.");
-        Ok(())
-    } else {
-        Err("plaintext mismatch".into())
-    }
+    report_demo(message, &plaintext, "a Tor onion service")
 }
 
-/// Without the `tor` feature, explain how to enable it. `async` for
-/// signature parity with the real implementation (the call site awaits it).
 #[cfg(not(feature = "tor"))]
 #[allow(clippy::unused_async)]
-async fn run_demo_tor(_message: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_demo_tor(_message: &[u8]) -> CliResult {
     Err("demo-tor needs the Tor transport: rebuild with \
          `cargo run -p styx-cli --features tor -- demo-tor`"
         .into())
