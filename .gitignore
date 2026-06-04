@@ -1,0 +1,14 @@
+# Whitelist gitignore: deny everything at the top level by default, then
+# re-allow only what is meant to be tracked. Adding a new tracked file means
+# adding an explicit `!` entry below.
+
+/*
+
+!README.md
+!LICENSE
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
+!.gitignore
+!docs/

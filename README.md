@@ -17,14 +17,13 @@ Anonymous, metadata-resistant, end-to-end encrypted chat over Tor onion services
   header encryption, fixed-size frames for metadata resistance.
 - Open, minimal, no telemetry, reproducible builds.
 
-Full design: [SPEC.md](SPEC.md).
-
 ## Status
 
 Pre-alpha. The crypto core (`styx-proto`) is feature-complete and **frozen for
-review** ([docs/proto-freeze.md](docs/proto-freeze.md)). A first end-to-end
-encrypted message works over a local transport; Tor onion transport is in
-progress.
+review** ([docs/proto-freeze.md](docs/proto-freeze.md)). End-to-end encrypted
+messages work over both a local transport and a real Tor onion service (Arti).
+Out-of-band contact invites, relay queues, and the CLI ([docs/cli.md](docs/cli.md))
+are in progress.
 
 ## Build
 
@@ -41,6 +40,12 @@ Local end-to-end demo (no Tor):
 cargo run -p styx-cli -- demo "hello"
 ```
 
+Over a real Tor onion service (needs network; bootstrap is slow):
+
+```
+cargo run -p styx-cli --features tor -- demo-tor "hello"
+```
+
 ## Workspace
 
 - `styx-proto` — protocol core: keys, hybrid X3DH, Double Ratchet, wire framing
@@ -53,9 +58,8 @@ cargo run -p styx-cli -- demo "hello"
 
 Styx composes vetted primitives and follows published designs (Signal, PQXDH,
 FIPS 203); it introduces no novel cryptography. It has **not** been
-professionally audited. Until an independent cryptographic review is complete
-(SPEC §18 #7), treat Styx as a research prototype only. Report issues per
-`SECURITY.md`.
+professionally audited. Until an independent cryptographic review is complete,
+treat Styx as a research prototype only.
 
 ## License
 
