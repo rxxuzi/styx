@@ -15,6 +15,7 @@
 //! [`Listener`](transport::Listener) traits as the TCP transport, so it
 //! drops into [`session`] with no change to it or to `styx-proto`.
 
+pub mod conn;
 pub mod framed;
 pub mod invite;
 pub mod ipc;
@@ -26,6 +27,7 @@ pub mod relay;
 pub mod session;
 pub mod transport;
 
+pub use conn::{accept, create_inbox, initiate, ConnError, ConnRequest, Connection, Inbox};
 pub use framed::{FramedError, FramedStream};
 pub use invite::{Invite, InviteError};
 pub use node::{serve, Node};
