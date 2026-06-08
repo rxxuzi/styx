@@ -43,6 +43,26 @@ pub enum Command {
     RelayAdd { onion: String },
     /// `styx relay rm <onion>`.
     RelayRemove { onion: String },
+    /// `styx invite` — mint a contact invite (returned as an opaque string to
+    /// hand someone out of band).
+    Invite,
+    /// `styx add <invite>` — add a contact from their invite (TOFU).
+    ContactAdd { invite: String },
+    /// `styx ls` — list contacts.
+    ContactList,
+    /// `styx name <contact> <petname>` — set or change a local petname.
+    ContactName { contact: String, petname: String },
+    /// `styx verify <contact>` — show the contact's safety number (and yours)
+    /// for an out-of-band comparison. Does not change state.
+    ContactVerify { contact: String },
+    /// `styx verify <contact> <number>` — confirm a contact by comparing the
+    /// out-of-band safety number; marks the contact verified on an exact match.
+    ContactConfirm {
+        contact: String,
+        safety_number: String,
+    },
+    /// `styx rm <contact>` — remove a contact.
+    ContactRemove { contact: String },
     /// `styx lock` — soft-lock: clear the in-RAM key.
     Lock,
     /// `styx stop` — orderly daemon shutdown.
@@ -64,6 +84,15 @@ pub enum Response {
     ConfigValue(Option<String>),
     /// Reply to [`Command::RelayList`].
     Relays(Vec<String>),
+    /// Reply to [`Command::Invite`]: the minted invite, encoded as an opaque
+    /// string for out-of-band sharing.
+    Invite(String),
+    /// Reply to [`Command::ContactList`] / [`Command::ContactAdd`] /
+    /// [`Command::ContactConfirm`]: the relevant contacts (all, or the one just
+    /// changed).
+    Contacts(Vec<ContactInfo>),
+    /// Reply to [`Command::ContactVerify`]: the safety numbers to compare.
+    Verify(VerifyInfo),
     /// The command failed; `message` is human-readable and carries no key
     /// material or message content.
     Error { message: String },
@@ -85,6 +114,26 @@ pub struct NodeStatus {
 pub struct IdInfo {
     pub styx_id: String,
     pub safety_number: String,
+}
+
+/// One contact, as shown by `styx ls` / `styx verify`. Carries no key material:
+/// the `styx_id` and `safety_number` are public fingerprints derived from the
+/// contact's identity (§4.2 / §11). `verified` is the TOFU state — `false`
+/// until the user compares the safety number out of band.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactInfo {
+    pub styx_id: String,
+    pub petname: Option<String>,
+    pub verified: bool,
+    pub safety_number: String,
+}
+
+/// The two safety numbers `styx verify <contact>` shows for an out-of-band
+/// comparison: the contact's (as this node holds it) and your own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyInfo {
+    pub contact: ContactInfo,
+    pub your_safety_number: String,
 }
 
 /// Maximum encoded IPC message size. Bounds the reader's allocation against a
@@ -219,6 +268,25 @@ mod tests {
         round_trip_command(&Command::RelayRemove {
             onion: "x.onion".into(),
         });
+        round_trip_command(&Command::Invite);
+        round_trip_command(&Command::ContactAdd {
+            invite: "BASE64INVITE".into(),
+        });
+        round_trip_command(&Command::ContactList);
+        round_trip_command(&Command::ContactName {
+            contact: "alice".into(),
+            petname: "Alice".into(),
+        });
+        round_trip_command(&Command::ContactVerify {
+            contact: "alice".into(),
+        });
+        round_trip_command(&Command::ContactConfirm {
+            contact: "alice".into(),
+            safety_number: "12345 67890".into(),
+        });
+        round_trip_command(&Command::ContactRemove {
+            contact: "alice".into(),
+        });
         round_trip_command(&Command::Lock);
         round_trip_command(&Command::Stop);
     }
@@ -242,6 +310,18 @@ mod tests {
         round_trip_response(&Response::ConfigValue(Some("v".into())));
         round_trip_response(&Response::ConfigValue(None));
         round_trip_response(&Response::Relays(vec!["x.onion".into()]));
+        round_trip_response(&Response::Invite("BASE64INVITE".into()));
+        let contact = ContactInfo {
+            styx_id: "STYX-AABB".into(),
+            petname: Some("Alice".into()),
+            verified: false,
+            safety_number: "12345 67890".into(),
+        };
+        round_trip_response(&Response::Contacts(vec![contact.clone()]));
+        round_trip_response(&Response::Verify(VerifyInfo {
+            contact,
+            your_safety_number: "09876 54321".into(),
+        }));
         round_trip_response(&Response::Error {
             message: "nope".into(),
         });

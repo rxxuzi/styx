@@ -28,6 +28,7 @@ getrandom = "0.2"
 blake3 = "1"
 directories = "6"
 serde = { version = "1", features = ["derive"] }
+base64 = "0.22.1"
 
 # Unix daemonize (double-fork + setsid). Windows detaches via the parent's
 # process creation flags instead, so no extra dep there.

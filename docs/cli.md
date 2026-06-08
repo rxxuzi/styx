@@ -24,11 +24,22 @@ not running, the command asks once before starting it:
 
 ## Contacts
 
-    styx add <invite>         add a contact from their invite
-    styx ls                   list contacts (petname, online state)
+    styx add <invite>         add a contact from their invite (trust on first use)
+    styx ls                   list contacts (Styx ID, petname, verified state)
     styx name <c> <petname>   set or change a local petname
-    styx verify <c>           show / compare the safety number
+    styx verify <c>           show the safety numbers to compare out of band
+    styx verify <c> "<num>"   confirm: mark verified if the number matches
     styx rm <c>               remove a contact
+
+A contact is added unverified. `styx verify <c>` shows the contact's safety
+number alongside your own; compare it out of band with what the contact reads
+from their own `styx id`, then run `styx verify <c> "<number>"` to mark them
+verified. A contact stays "unverified" in `styx ls` until then (the safety
+number proves the invite was untampered, not that it came from the right
+person — only the out-of-band compare does that).
+
+Invites are an opaque string for now (the `styx://invite/v1/...` form lands
+later); hand the output of `styx invite` to your contact however you like.
 
 ## Talk (text)
 

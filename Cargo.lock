@@ -3647,6 +3647,7 @@ name = "styx-daemon"
 version = "0.1.0"
 dependencies = [
  "arti-client",
+ "base64",
  "blake3",
  "directories",
  "futures",

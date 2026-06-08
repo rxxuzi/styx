@@ -17,7 +17,7 @@ use styx_daemon::paths::{config_file, default_ipc_endpoint};
 use styx_daemon::{
     run_initiator, run_responder, Listener, TcpListenerIncoming, TcpTransport, Transport,
 };
-use styx_ipc::{Command as IpcCommand, NodeStatus, Response};
+use styx_ipc::{Command as IpcCommand, ContactInfo, NodeStatus, Response, VerifyInfo};
 use styx_proto::keys::{IdentityKey, OneTimePrekey, PqPrekey, PrekeyBundle, SignedPrekey};
 
 #[derive(Parser)]
@@ -57,8 +57,12 @@ enum Cmd {
     Ls,
     /// Set or change a local petname.
     Name { contact: String, petname: String },
-    /// Show / compare the safety number.
-    Verify { contact: String },
+    /// Show the safety number, or confirm it by passing the contact's number
+    /// (quote it if it contains spaces) to mark the contact verified.
+    Verify {
+        contact: String,
+        number: Option<String>,
+    },
     /// Remove a contact.
     Rm { contact: String },
     /// Interactive session (TTY only).
@@ -203,13 +207,35 @@ async fn run(cli: Cli, endpoint: String) -> CliResult {
             Ok(())
         }
 
+        // ---- contacts (wired to the daemon) ----
+        Cmd::Invite => daemon_call(&endpoint, IpcCommand::Invite, cli.json).await,
+        Cmd::Add { invite } => {
+            daemon_call(&endpoint, IpcCommand::ContactAdd { invite }, cli.json).await
+        }
+        Cmd::Ls => daemon_call(&endpoint, IpcCommand::ContactList, cli.json).await,
+        Cmd::Name { contact, petname } => {
+            daemon_call(
+                &endpoint,
+                IpcCommand::ContactName { contact, petname },
+                cli.json,
+            )
+            .await
+        }
+        Cmd::Verify { contact, number } => {
+            let command = match number {
+                Some(safety_number) => IpcCommand::ContactConfirm {
+                    contact,
+                    safety_number,
+                },
+                None => IpcCommand::ContactVerify { contact },
+            };
+            daemon_call(&endpoint, command, cli.json).await
+        }
+        Cmd::Rm { contact } => {
+            daemon_call(&endpoint, IpcCommand::ContactRemove { contact }, cli.json).await
+        }
+
         // ---- not yet implemented (clean message) ----
-        Cmd::Invite => not_yet_ok("invite generation"),
-        Cmd::Add { .. } => not_yet_ok("adding a contact from an invite"),
-        Cmd::Ls => not_yet_ok("contact list"),
-        Cmd::Name { .. } => not_yet_ok("petnames"),
-        Cmd::Verify { .. } => not_yet_ok("safety-number verification"),
-        Cmd::Rm { .. } => not_yet_ok("removing a contact"),
         Cmd::Send { .. } => not_yet_ok("file send"),
         Cmd::Get { .. } => not_yet_ok("file download"),
         Cmd::Burn { .. } => not_yet_ok("burn (crypto-shred)"),
@@ -348,9 +374,46 @@ fn print_response(response: &Response, json: bool) -> CliResult {
                 println!("{r}");
             }
         }
+        Response::Invite(invite) => {
+            println!("{invite}");
+            eprintln!("(hand this to your contact out of band; they run `styx add <invite>`)");
+        }
+        Response::Contacts(contacts) => print_contacts(contacts),
+        Response::Verify(v) => print_verify(v),
         Response::Error { message } => eprintln!("error: {message}"),
     }
     Ok(())
+}
+
+fn print_contacts(contacts: &[ContactInfo]) {
+    if contacts.is_empty() {
+        println!("(no contacts)");
+        return;
+    }
+    for c in contacts {
+        let name = c.petname.as_deref().unwrap_or("-");
+        let mark = if c.verified { "verified" } else { "unverified" };
+        println!("{}  {name}  [{mark}]", c.styx_id);
+    }
+}
+
+fn print_verify(v: &VerifyInfo) {
+    let who = v.contact.petname.as_deref().unwrap_or(&v.contact.styx_id);
+    println!("Contact:       {who}");
+    println!(
+        "Status:        {}",
+        if v.contact.verified {
+            "verified"
+        } else {
+            "unverified"
+        }
+    );
+    println!("Their number:  {}", v.contact.safety_number);
+    println!("Your number:   {}", v.your_safety_number);
+    println!();
+    println!("Compare their number with what they read from their own `styx id`.");
+    println!("If they match, confirm with:");
+    println!("    styx verify {who} \"{}\"", v.contact.safety_number);
 }
 
 fn print_status(s: &NodeStatus) {
