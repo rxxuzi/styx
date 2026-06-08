@@ -63,6 +63,12 @@ pub enum Command {
     },
     /// `styx rm <contact>` — remove a contact.
     ContactRemove { contact: String },
+    /// `styx msg <contact> <text>` — send one text message. Establishes the
+    /// session (X3DH over the relay) on first use, then sends over the ratchet.
+    Send { contact: String, text: String },
+    /// `styx chat` polls this to drain newly-arrived messages. Returns the
+    /// decrypted plaintexts buffered since the last poll, across all contacts.
+    Poll,
     /// `styx lock` — soft-lock: clear the in-RAM key.
     Lock,
     /// `styx stop` — orderly daemon shutdown.
@@ -93,6 +99,9 @@ pub enum Response {
     Contacts(Vec<ContactInfo>),
     /// Reply to [`Command::ContactVerify`]: the safety numbers to compare.
     Verify(VerifyInfo),
+    /// Reply to [`Command::Poll`]: messages decrypted since the last poll, in
+    /// arrival order (possibly empty).
+    Messages(Vec<Message>),
     /// The command failed; `message` is human-readable and carries no key
     /// material or message content.
     Error { message: String },
@@ -134,6 +143,17 @@ pub struct ContactInfo {
 pub struct VerifyInfo {
     pub contact: ContactInfo,
     pub your_safety_number: String,
+}
+
+/// One decrypted incoming message, as drained by [`Command::Poll`]. Identifies
+/// the sender by the same public fingerprint shown in `styx ls` (no key
+/// material). `text` is the message body decoded as UTF-8 (lossily); binary
+/// payloads are a later concern (§13 file sharing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub from_styx_id: String,
+    pub from_petname: Option<String>,
+    pub text: String,
 }
 
 /// Maximum encoded IPC message size. Bounds the reader's allocation against a
@@ -287,6 +307,11 @@ mod tests {
         round_trip_command(&Command::ContactRemove {
             contact: "alice".into(),
         });
+        round_trip_command(&Command::Send {
+            contact: "alice".into(),
+            text: "hello".into(),
+        });
+        round_trip_command(&Command::Poll);
         round_trip_command(&Command::Lock);
         round_trip_command(&Command::Stop);
     }
@@ -322,6 +347,11 @@ mod tests {
             contact,
             your_safety_number: "09876 54321".into(),
         }));
+        round_trip_response(&Response::Messages(vec![Message {
+            from_styx_id: "STYX-AABB".into(),
+            from_petname: Some("Alice".into()),
+            text: "hi there".into(),
+        }]));
         round_trip_response(&Response::Error {
             message: "nope".into(),
         });

@@ -15,7 +15,7 @@ path = "src/main.rs"
 styx-ipc = { path = "../styx-ipc" }
 styx-proto = { path = "../styx-proto" }
 styx-daemon = { path = "../styx-daemon" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time"] }
 rand_chacha = "0.10.0"
 getrandom = "0.2"
 clap = { version = "4", features = ["derive"] }

@@ -30,7 +30,7 @@ pub mod transport;
 pub use conn::{accept, create_inbox, initiate, ConnError, ConnRequest, Connection, Inbox};
 pub use framed::{FramedError, FramedStream};
 pub use invite::{Invite, InviteError};
-pub use node::{serve, Node};
+pub use node::{run_delivery_loop, serve, Node};
 pub use relay::{serve_relay, Relay};
 pub use session::{run_initiator, run_responder, BootstrapError, RATCHET_AD};
 pub use transport::{ByteStream, Listener, TcpListenerIncoming, TcpTransport, Transport};

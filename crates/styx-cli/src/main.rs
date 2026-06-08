@@ -17,7 +17,7 @@ use styx_daemon::paths::{config_file, default_ipc_endpoint};
 use styx_daemon::{
     run_initiator, run_responder, Listener, TcpListenerIncoming, TcpTransport, Transport,
 };
-use styx_ipc::{Command as IpcCommand, ContactInfo, NodeStatus, Response, VerifyInfo};
+use styx_ipc::{Command as IpcCommand, ContactInfo, Message, NodeStatus, Response, VerifyInfo};
 use styx_proto::keys::{IdentityKey, OneTimePrekey, PqPrekey, PrekeyBundle, SignedPrekey};
 
 #[derive(Parser)]
@@ -183,28 +183,21 @@ async fn run(cli: Cli, endpoint: String) -> CliResult {
             println!("styx {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Cmd::Chat { contact: _ } => {
-            if std::io::stdin().is_terminal() {
-                not_yet("interactive chat UI");
-            } else {
-                eprintln!(
-                    "`styx chat` is interactive (TTY only); pipe input to `styx msg` instead"
-                );
-                std::process::exit(2);
-            }
-            Ok(())
-        }
+        Cmd::Chat { contact } => run_chat(&endpoint, &contact).await,
         Cmd::Msg { contact, text } => {
             let body = match text {
                 Some(t) => t,
                 None => read_stdin_text()?,
             };
-            // Input handling works; delivery itself awaits the relay slice.
-            not_yet(&format!(
-                "message delivery to {contact} ({} bytes ready; needs relay queues)",
-                body.len()
-            ));
-            Ok(())
+            daemon_call(
+                &endpoint,
+                IpcCommand::Send {
+                    contact,
+                    text: body,
+                },
+                cli.json,
+            )
+            .await
         }
 
         // ---- contacts (wired to the daemon) ----
@@ -279,6 +272,66 @@ async fn daemon_call(endpoint: &str, command: IpcCommand, json: bool) -> CliResu
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// Send one command to the daemon and return the reply, without printing. Used
+/// by the interactive chat loop. Assumes the daemon is already up.
+async fn daemon_request(
+    endpoint: &str,
+    command: IpcCommand,
+) -> Result<Response, Box<dyn std::error::Error>> {
+    let mut stream = connect(endpoint).await?;
+    write_command(&mut stream, &command).await?;
+    Ok(read_response(&mut stream).await?)
+}
+
+/// Interactive chat: read lines from the terminal (each is a message), and poll
+/// the daemon for incoming messages on a fixed cadence, printing them as they
+/// arrive. Ctrl-D (EOF) ends the session. TTY only.
+async fn run_chat(endpoint: &str, contact: &str) -> CliResult {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    if !std::io::stdin().is_terminal() {
+        eprintln!("`styx chat` is interactive (TTY only); pipe input to `styx msg` instead");
+        std::process::exit(2);
+    }
+    // Make sure the daemon (and its delivery loop) is running.
+    let _ = ensure_daemon(endpoint).await?;
+    println!("chat with {contact} — type a message, Enter to send, Ctrl-D to quit");
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut poll = tokio::time::interval(std::time::Duration::from_millis(500));
+    loop {
+        tokio::select! {
+            line = lines.next_line() => match line? {
+                None => break, // EOF
+                Some(text) if text.trim().is_empty() => {}
+                Some(text) => {
+                    let resp = daemon_request(
+                        endpoint,
+                        IpcCommand::Send { contact: contact.to_string(), text },
+                    )
+                    .await?;
+                    if let Response::Error { message } = resp {
+                        eprintln!("error: {message}");
+                    }
+                }
+            },
+            _ = poll.tick() => {
+                if let Response::Messages(msgs) = daemon_request(endpoint, IpcCommand::Poll).await? {
+                    for m in &msgs {
+                        print_incoming(m);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_incoming(m: &Message) {
+    let who = m.from_petname.as_deref().unwrap_or(&m.from_styx_id);
+    println!("{who}: {}", m.text);
 }
 
 /// Connect to the daemon, offering to start it if it is not running.
@@ -380,6 +433,11 @@ fn print_response(response: &Response, json: bool) -> CliResult {
         }
         Response::Contacts(contacts) => print_contacts(contacts),
         Response::Verify(v) => print_verify(v),
+        Response::Messages(msgs) => {
+            for m in msgs {
+                print_incoming(m);
+            }
+        }
         Response::Error { message } => eprintln!("error: {message}"),
     }
     Ok(())

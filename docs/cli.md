@@ -48,6 +48,13 @@ later); hand the output of `styx invite` to your contact however you like.
     styx msg <c> [text]       one-shot text. Reads stdin if no text:
                                   echo "hi" | styx msg alice
 
+The first `styx msg` (or `styx chat`) to a contact you added establishes the
+session over the relay; later messages reuse it. You must have at least one
+relay configured (`styx relay add`). Messaging a contact who reached *you*
+first works as soon as they have — their first message establishes the session
+on this side. `styx chat` shows incoming messages as they arrive (it polls the
+daemon); Ctrl-D leaves the chat.
+
 ## Files
 
     styx send <c> <file>      send a file

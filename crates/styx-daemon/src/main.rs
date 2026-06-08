@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use styx_daemon::ipc::{connect, Listener};
-use styx_daemon::node::{serve, Node};
+use styx_daemon::node::{run_delivery_loop, serve, Node};
 use styx_daemon::paths::default_ipc_endpoint;
 
 struct Args {
@@ -79,6 +79,8 @@ async fn run(endpoint: String) {
     };
     eprintln!("styxd: serving on {endpoint}");
     let node = Arc::new(Mutex::new(Node::new()));
+    // Background delivery: poll the relay for inbound connections and messages.
+    tokio::spawn(run_delivery_loop(Arc::clone(&node)));
     if let Err(e) = serve(node, listener).await {
         eprintln!("styxd: serve error: {e}");
         std::process::exit(1);

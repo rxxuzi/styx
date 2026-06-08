@@ -14,15 +14,21 @@ use std::sync::Arc;
 use base64::Engine;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
+use rand_core::CryptoRng;
 use tokio::sync::Mutex;
 
-use styx_ipc::{Command, ContactInfo, IdInfo, NodeStatus, Response, VerifyInfo};
+use styx_ipc::{Command, ContactInfo, IdInfo, Message, NodeStatus, Response, VerifyInfo};
 use styx_proto::keys::{
     IdentityKey, IdentityPublicKey, OneTimePrekey, PqPrekey, PrekeyBundle, SignedPrekey,
 };
 
+use crate::conn::{accept, create_inbox, initiate, queue_id_from_secret, Connection, Inbox};
 use crate::invite::Invite;
 use crate::ipc::{read_command, write_response, Listener};
+use crate::relay::{
+    create_queue, AuthSecret, QueueId, RelayError, RelayWireError, AUTH_LEN, QUEUE_ID_LEN,
+};
+use crate::transport::{ByteStream, TcpTransport, Transport};
 
 /// Base64 (standard alphabet) for the opaque invite string. A pragmatic
 /// encoding until the `styx://invite/v1/...` form lands; the bytes are
@@ -46,13 +52,21 @@ struct Prekeys {
     otp: OneTimePrekey,
 }
 
-/// A TOFU contact. Holds only the peer's public identity; the Styx ID and
-/// safety number are derived on demand. `verified` flips once the user compares
-/// the safety number out of band (`styx verify`).
+/// A TOFU contact. Holds the peer's public identity (the Styx ID and safety
+/// number are derived on demand) and, once established, the live conversation.
+/// `verified` flips once the user compares the safety number out of band
+/// (`styx verify`).
 struct Contact {
     identity: IdentityPublicKey,
     petname: Option<String>,
     verified: bool,
+    /// Present for contacts added via `styx add` (we are the initiator): the
+    /// invite used to bootstrap the session on first send. `None` for contacts
+    /// learned by accepting an inbound connection — there the session is
+    /// established before the contact exists, so no invite is needed.
+    invite: Option<Invite>,
+    /// The live Double Ratchet conversation over the relay, once established.
+    session: Option<Connection>,
 }
 
 impl Contact {
@@ -67,12 +81,30 @@ impl Contact {
     }
 }
 
+/// A receive queue this node created for an invite it minted, waiting for the
+/// invitee's first connection. [`Node::poll_once`] creates it on the relay
+/// lazily and accepts inbound connections on it; once a connection is accepted
+/// the pending invite is dropped, so a leaked invite cannot be replayed into a
+/// second session (one-time invite consumption).
+struct PendingInvite {
+    inbox: Inbox,
+    /// Whether the queue exists on the relay yet. Minting is a pure state op
+    /// (no relay I/O), so the poll loop does the create.
+    created: bool,
+}
+
 /// In-memory daemon state. One per running `styxd`.
 #[derive(Default)]
 pub struct Node {
     identity: Option<IdentityKey>,
     prekeys: Option<Prekeys>,
     contacts: Vec<Contact>,
+    /// Invites minted by this node, awaiting (or having consumed) a first
+    /// connection. See [`PendingInvite`].
+    pending_invites: Vec<PendingInvite>,
+    /// Decrypted messages received since the last [`Command::Poll`], with the
+    /// sender's identity. Drained by polling; never written to disk.
+    incoming: Vec<(IdentityPublicKey, Vec<u8>)>,
     config: BTreeMap<String, String>,
     relays: Vec<String>,
     locked: bool,
@@ -134,6 +166,21 @@ impl Node {
                 Response::Ok
             }
             Command::Stop => Response::Ok,
+            // Live commands touch the relay (async I/O) and are dispatched via
+            // [`Node::handle_live`]; they never reach the pure handler.
+            Command::Send { .. } | Command::Poll => Response::Error {
+                message: "internal: relay command routed to the sync handler".to_string(),
+            },
+        }
+    }
+
+    /// Handle a command that needs relay I/O (`Send` / `Poll`). Everything else
+    /// goes through the pure [`Node::handle`].
+    pub async fn handle_live(&mut self, cmd: Command) -> Response {
+        match cmd {
+            Command::Send { contact, text } => self.send_message(&contact, &text).await,
+            Command::Poll => Response::Messages(self.drain_incoming()),
+            other => self.handle(other),
         }
     }
 
@@ -144,7 +191,7 @@ impl Node {
             onion_address: self.onion_address.clone(),
             relays: self.relays.len(),
             contacts: self.contacts.len(),
-            sessions: 0,
+            sessions: self.contacts.iter().filter(|c| c.session.is_some()).count(),
         }
     }
 
@@ -180,7 +227,8 @@ impl Node {
                 message: "configure a relay first: styx relay add <onion>".to_string(),
             };
         };
-        // Fresh one-time send-queue secret, straight from the OS CSPRNG.
+        // Fresh one-time send-queue secret, straight from the OS CSPRNG. This
+        // is the bearer secret the invitee uses to post into our receive queue.
         let mut secret = [0u8; 32];
         getrandom::getrandom(&mut secret).expect("OS entropy source unavailable");
         let bundle = PrekeyBundle::issue(
@@ -189,12 +237,25 @@ impl Node {
             &pk.pqpk.public(),
             Some(&pk.otp.public()),
         );
-        match Invite::create(id, bundle, &relay, secret) {
-            Ok(invite) => Response::Invite(INVITE_B64.encode(invite.to_wire())),
-            Err(e) => Response::Error {
-                message: format!("could not mint invite: {e}"),
-            },
-        }
+        let invite = match Invite::create(id, bundle, &relay, secret) {
+            Ok(invite) => invite,
+            Err(e) => {
+                return Response::Error {
+                    message: format!("could not mint invite: {e}"),
+                }
+            }
+        };
+        // Register the receive queue this invite points at. The send half is
+        // the invite secret (so the invitee can post); the recv half is private
+        // and used to poll. The relay-side create is done lazily by the poll
+        // loop (minting itself does no I/O).
+        let mut rng = os_rng();
+        let inbox = invite_inbox(&secret, &mut rng);
+        self.pending_invites.push(PendingInvite {
+            inbox,
+            created: false,
+        });
+        Response::Invite(INVITE_B64.encode(invite.to_wire()))
     }
 
     /// Add a contact from their invite (Trust On First Use). Decodes and
@@ -238,6 +299,8 @@ impl Node {
             identity: claimed,
             petname: None,
             verified: false,
+            invite: Some(invite),
+            session: None,
         });
         Response::Contacts(vec![self.contacts.last().expect("just pushed").info()])
     }
@@ -317,6 +380,244 @@ impl Node {
             }),
         }
     }
+
+    /// Send one text message to a contact (`styx msg`). On first use we are the
+    /// initiator: create our reply queue, run X3DH over the relay, and post the
+    /// message (the session is then cached on the contact). Afterwards we send
+    /// over the established ratchet. A contact we only learned by *accepting* an
+    /// inbound connection has a session already, so this just sends.
+    async fn send_message(&mut self, query: &str, text: &str) -> Response {
+        if self.locked {
+            return Response::Error {
+                message: "node is locked — unlock first".to_string(),
+            };
+        }
+        let i = match self.find_contact(query) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        let Some(addr) = self.relays.first().cloned() else {
+            return Response::Error {
+                message: "configure a relay first: styx relay add <onion>".to_string(),
+            };
+        };
+        let mut relay = match dial_relay(&addr).await {
+            Ok(s) => s,
+            Err(e) => {
+                return Response::Error {
+                    message: format!("relay unreachable: {e}"),
+                }
+            }
+        };
+        let mut rng = os_rng();
+
+        // Steady state: send over the live ratchet.
+        if self.contacts[i].session.is_some() {
+            let conn = self.contacts[i].session.as_mut().expect("checked is_some");
+            return match conn.send(&mut relay, &mut rng, text.as_bytes()).await {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error {
+                    message: format!("send failed: {e}"),
+                },
+            };
+        }
+
+        // First contact: we must hold an invite (i.e. we added them).
+        let Some(my_id) = self.identity.as_ref() else {
+            return not_initialized();
+        };
+        let Some(invite) = self.contacts[i].invite.as_ref() else {
+            return Response::Error {
+                message: "no session yet — this contact connected to us; \
+                          wait for their first message before replying"
+                    .to_string(),
+            };
+        };
+        let my_inbox = match create_inbox(&mut relay, &mut rng).await {
+            Ok(ib) => ib,
+            Err(e) => {
+                return Response::Error {
+                    message: format!("could not create reply queue: {e}"),
+                }
+            }
+        };
+        let conn = match initiate(
+            &mut relay,
+            &mut rng,
+            my_id,
+            invite,
+            &my_inbox,
+            text.as_bytes(),
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return Response::Error {
+                    message: format!("could not start session: {e}"),
+                }
+            }
+        };
+        self.contacts[i].session = Some(conn);
+        Response::Ok
+    }
+
+    /// One delivery cycle, driven by the daemon's background loop: create any
+    /// not-yet-created invite queues on the relay, accept inbound connections on
+    /// them, and drain established sessions. Decrypted plaintext is buffered for
+    /// the next [`Command::Poll`]. Best-effort — a relay error on one queue is
+    /// skipped, never fatal.
+    pub async fn poll_once(&mut self) {
+        if self.locked {
+            return;
+        }
+        let Some(addr) = self.relays.first().cloned() else {
+            return;
+        };
+        if self.identity.is_none() || self.prekeys.is_none() {
+            return;
+        }
+        self.ensure_invite_queues(&addr).await;
+        self.accept_pending(&addr).await;
+        self.drain_sessions(&addr).await;
+    }
+
+    /// Create any pending-invite receive queues that do not yet exist on the
+    /// relay (minting is a pure state op, so the queue create is deferred here).
+    async fn ensure_invite_queues(&mut self, addr: &str) {
+        for idx in 0..self.pending_invites.len() {
+            if self.pending_invites[idx].created {
+                continue;
+            }
+            let inbox = self.pending_invites[idx].inbox.clone();
+            let Ok(mut relay) = dial_relay(addr).await else {
+                continue;
+            };
+            let created = matches!(
+                create_queue(
+                    &mut relay,
+                    inbox.recv_id,
+                    inbox.send_id,
+                    &inbox.recv_auth,
+                    &inbox.send_auth,
+                )
+                .await,
+                Ok(()) | Err(RelayWireError::Relay(RelayError::QueueExists))
+            );
+            if created {
+                self.pending_invites[idx].created = true;
+            }
+        }
+    }
+
+    /// Accept inbound connections on pending invites. A successful accept
+    /// consumes the invite (one-time): the pending invite is dropped and the
+    /// resulting session takes over polling that same queue, so a replayed
+    /// connection request afterwards has no pending invite to match and cannot
+    /// open a second session.
+    async fn accept_pending(&mut self, addr: &str) {
+        let (Some(my_id), Some(pk)) = (self.identity.as_ref(), self.prekeys.as_ref()) else {
+            return;
+        };
+        let mut consumed = Vec::new();
+        let mut accepted: Vec<(Connection, Vec<Vec<u8>>)> = Vec::new();
+        for idx in 0..self.pending_invites.len() {
+            if !self.pending_invites[idx].created {
+                continue;
+            }
+            let inbox = self.pending_invites[idx].inbox.clone();
+            let Ok(mut relay) = dial_relay(addr).await else {
+                continue;
+            };
+            let mut rng = os_rng();
+            // Nothing waiting yet, or a malformed/replayed frame: just skip.
+            if let Ok((conn, msgs)) = accept(
+                &mut relay,
+                &mut rng,
+                my_id,
+                &pk.spk,
+                &pk.pqpk,
+                Some(&pk.otp),
+                &inbox,
+            )
+            .await
+            {
+                accepted.push((conn, msgs));
+                consumed.push(idx);
+            }
+        }
+        for idx in consumed.into_iter().rev() {
+            self.pending_invites.remove(idx);
+        }
+        for (conn, msgs) in accepted {
+            let peer = *conn.peer_identity();
+            for m in msgs {
+                self.incoming.push((peer, m));
+            }
+            if let Some(c) = self
+                .contacts
+                .iter_mut()
+                .find(|c| c.identity.to_wire() == peer.to_wire())
+            {
+                c.session = Some(conn);
+            } else {
+                self.contacts.push(Contact {
+                    identity: peer,
+                    petname: None,
+                    verified: false,
+                    invite: None,
+                    session: Some(conn),
+                });
+            }
+        }
+    }
+
+    /// Drain established sessions, buffering decrypted plaintext. A stray or
+    /// replayed frame must not kill a session, so a receive error is skipped.
+    async fn drain_sessions(&mut self, addr: &str) {
+        let with_session: Vec<usize> = self
+            .contacts
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.session.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        for idx in with_session {
+            let Ok(mut relay) = dial_relay(addr).await else {
+                continue;
+            };
+            let mut rng = os_rng();
+            let peer = self.contacts[idx].identity;
+            let Some(conn) = self.contacts[idx].session.as_mut() else {
+                continue;
+            };
+            if let Ok(msgs) = conn.receive(&mut relay, &mut rng).await {
+                for m in msgs {
+                    self.incoming.push((peer, m));
+                }
+            }
+        }
+    }
+
+    /// Drain and return the messages received since the last poll.
+    fn drain_incoming(&mut self) -> Vec<Message> {
+        let pending = std::mem::take(&mut self.incoming);
+        pending
+            .into_iter()
+            .map(|(peer, body)| {
+                let petname = self
+                    .contacts
+                    .iter()
+                    .find(|c| c.identity.to_wire() == peer.to_wire())
+                    .and_then(|c| c.petname.clone());
+                Message {
+                    from_styx_id: derive_id(&peer).styx_id,
+                    from_petname: petname,
+                    text: String::from_utf8_lossy(&body).into_owned(),
+                }
+            })
+            .collect()
+    }
 }
 
 /// The "not initialized" error, shared by every command that needs the identity.
@@ -341,6 +642,29 @@ fn contact_matches(contact: &Contact, query: &str) -> bool {
     styx_id
         .to_ascii_uppercase()
         .contains(&query.to_ascii_uppercase())
+}
+
+/// Dial the relay. TCP for now (the de-risk transport, §9a); §9c swaps this for
+/// the onion transport with no change to the callers, which are generic over
+/// [`ByteStream`].
+async fn dial_relay(addr: &str) -> std::io::Result<impl ByteStream> {
+    TcpTransport.dial(addr).await
+}
+
+/// Build the receive queue an invite points at: the send half is the invite
+/// secret (so the invitee can post, deriving the queue id from it), the recv
+/// half is fresh and private to us.
+fn invite_inbox<R: CryptoRng>(secret: &AuthSecret, rng: &mut R) -> Inbox {
+    let mut recv_id = [0u8; QUEUE_ID_LEN];
+    rng.fill_bytes(&mut recv_id);
+    let mut recv_auth = [0u8; AUTH_LEN];
+    rng.fill_bytes(&mut recv_auth);
+    Inbox {
+        recv_id: QueueId(recv_id),
+        recv_auth,
+        send_id: queue_id_from_secret(secret),
+        send_auth: *secret,
+    }
 }
 
 /// Derive the human-facing Styx ID and safety number from an identity public
@@ -383,6 +707,20 @@ fn safety_number(digest: &[u8; 32]) -> String {
         .join(" ")
 }
 
+/// How often the background delivery loop polls the relay (milliseconds).
+const DELIVERY_POLL_MS: u64 = 250;
+
+/// Background delivery: on a fixed cadence, accept inbound connections and drain
+/// established sessions ([`Node::poll_once`]). Spawned by `styxd`; runs until the
+/// process exits (a `Stop` command ends the serve loop and the process).
+pub async fn run_delivery_loop(node: Arc<Mutex<Node>>) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(DELIVERY_POLL_MS));
+    loop {
+        tick.tick().await;
+        node.lock().await.poll_once().await;
+    }
+}
+
 /// Serve IPC requests until a [`Command::Stop`] is received (or a fatal accept
 /// error). Each connection carries exactly one request/response, matching the
 /// one-shot `styx` CLI.
@@ -399,7 +737,10 @@ pub async fn serve(node: Arc<Mutex<Node>>, mut listener: Listener) -> std::io::R
         let stop = matches!(cmd, Command::Stop);
         let response = {
             let mut node = node.lock().await;
-            node.handle(cmd)
+            match cmd {
+                Command::Send { .. } | Command::Poll => node.handle_live(cmd).await,
+                other => node.handle(other),
+            }
         };
         let _ = write_response(&mut stream, &response).await;
         if stop {
