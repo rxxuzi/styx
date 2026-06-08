@@ -113,7 +113,13 @@ async fn run(endpoint: String) {
         }
     };
     eprintln!("styxd: serving on {endpoint}");
-    let node = Arc::new(Mutex::new(Node::new()));
+    let mut node = Node::new();
+    // Point the node at the encrypted-at-rest store. If one already exists, the
+    // node starts awaiting `unlock`; otherwise it is RAM-only until `persist`.
+    if let Some(path) = styx_daemon::paths::store_file() {
+        node.prepare_store(path);
+    }
+    let node = Arc::new(Mutex::new(node));
     // Background delivery: poll the relay for inbound connections and messages.
     tokio::spawn(run_delivery_loop(Arc::clone(&node)));
     if let Err(e) = serve(node, listener).await {

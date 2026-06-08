@@ -42,3 +42,11 @@ pub fn default_ipc_endpoint() -> String {
 pub fn config_file() -> Option<PathBuf> {
     project_dirs().map(|d| d.config_dir().join("config.toml"))
 }
+
+/// Path to the encrypted-at-rest store (`store.sxst`). `None` if no home
+/// directory can be determined. The file is created only when the user opts into
+/// persistence (`styx persist`); its absence means RAM-only.
+#[must_use]
+pub fn store_file() -> Option<PathBuf> {
+    project_dirs().map(|d| d.data_dir().join("store.sxst"))
+}

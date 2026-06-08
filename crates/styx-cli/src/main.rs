@@ -45,8 +45,16 @@ enum Cmd {
     Stop,
     /// Active sessions, contacts, onion address, relay state.
     Ps,
-    /// First run — create your identity and local store.
-    Init,
+    /// First run — create your identity. With --persist, also enable
+    /// encrypted-at-rest storage (prompts for a passphrase).
+    Init {
+        /// Enable encrypted-at-rest persistence (asks for a passphrase).
+        #[arg(long)]
+        persist: bool,
+    },
+    /// Unlock an encrypted-at-rest node after a restart (prompts if the
+    /// passphrase is not given).
+    Unlock { passphrase: Option<String> },
     /// Show your Styx ID and safety number.
     Id,
     /// Generate an invite to hand someone out of band.
@@ -145,7 +153,20 @@ async fn run(cli: Cli, endpoint: String) -> CliResult {
     match cli.command {
         // ---- wired to the daemon ----
         Cmd::Ps => daemon_call(&endpoint, IpcCommand::Status, cli.json).await,
-        Cmd::Init => daemon_call(&endpoint, IpcCommand::Init, cli.json).await,
+        Cmd::Init { persist } => {
+            if persist {
+                init_and_persist(&endpoint, cli.json).await
+            } else {
+                daemon_call(&endpoint, IpcCommand::Init, cli.json).await
+            }
+        }
+        Cmd::Unlock { passphrase } => {
+            let passphrase = match passphrase {
+                Some(p) => p,
+                None => rpassword::prompt_password("Passphrase: ")?,
+            };
+            daemon_call(&endpoint, IpcCommand::Unlock { passphrase }, cli.json).await
+        }
         Cmd::Id => daemon_call(&endpoint, IpcCommand::ShowId, cli.json).await,
         Cmd::Lock => daemon_call(&endpoint, IpcCommand::Lock, cli.json).await,
         Cmd::Stop => daemon_call(&endpoint, IpcCommand::Stop, cli.json).await,
@@ -272,6 +293,21 @@ async fn daemon_call(endpoint: &str, command: IpcCommand, json: bool) -> CliResu
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// `styx init --persist`: create the identity, then enable encrypted-at-rest
+/// storage under a freshly entered passphrase (confirmed, never echoed).
+async fn init_and_persist(endpoint: &str, json: bool) -> CliResult {
+    daemon_call(endpoint, IpcCommand::Init, json).await?;
+    let p1 = rpassword::prompt_password("New passphrase: ")?;
+    if p1.is_empty() {
+        return Err("passphrase must not be empty".into());
+    }
+    let p2 = rpassword::prompt_password("Confirm passphrase: ")?;
+    if p1 != p2 {
+        return Err("passphrases do not match".into());
+    }
+    daemon_call(endpoint, IpcCommand::Persist { passphrase: p1 }, json).await
 }
 
 /// Send one command to the daemon and return the reply, without printing. Used

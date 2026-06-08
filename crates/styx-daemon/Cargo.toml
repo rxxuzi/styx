@@ -31,6 +31,13 @@ directories = "6"
 serde = { version = "1", features = ["derive"] }
 base64 = "0.22.1"
 
+# Encrypted-at-rest store (§14): argon2id stretches the passphrase, the store is
+# sealed under XChaCha20-Poly1305. zeroize wipes the derived key + master seed.
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+zeroize = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+
 # Unix daemonize (double-fork + setsid). Windows detaches via the parent's
 # process creation flags instead, so no extra dep there.
 [target.'cfg(unix)'.dependencies]

@@ -11,16 +11,17 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use std::path::PathBuf;
+
 use base64::Engine;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use rand_core::CryptoRng;
 use tokio::sync::Mutex;
+use zeroize::Zeroizing;
 
 use styx_ipc::{Command, ContactInfo, IdInfo, Message, NodeStatus, Response, VerifyInfo};
-use styx_proto::keys::{
-    IdentityKey, IdentityPublicKey, OneTimePrekey, PqPrekey, PrekeyBundle, SignedPrekey,
-};
+use styx_proto::keys::{IdentityKey, IdentityPublicKey, PqPrekey, PrekeyBundle, SignedPrekey};
 
 use crate::conn::{accept, create_inbox, initiate, queue_id_from_secret, Connection, Inbox};
 use crate::invite::Invite;
@@ -28,6 +29,7 @@ use crate::ipc::{read_command, write_response, Listener};
 use crate::relay::{
     create_queue, AuthSecret, QueueId, RelayError, RelayWireError, AUTH_LEN, QUEUE_ID_LEN,
 };
+use crate::store::{self, PersistedContact, PersistedInbox, StoreData, StoreKey, GENERATE_VERSION};
 use crate::transport::{ByteStream, TcpTransport, Transport};
 
 /// Base64 (standard alphabet) for the opaque invite string. A pragmatic
@@ -43,13 +45,30 @@ fn os_rng() -> ChaCha20Rng {
     ChaCha20Rng::from_seed(seed)
 }
 
-/// The node's own published prekey material (§6.1). Generated once at
-/// [`Node::init`] alongside the identity and reused when minting invites, so
-/// every invite carries the same prekeys the node will later answer with.
+/// The node's own published long-term prekey material (§6.1). Re-derived
+/// deterministically from the master seed (see [`derive_keys_from_seed`]) so it
+/// survives a restart of an encrypted-at-rest node, and reused across invites.
+///
+/// No one-time prekey (OPK): regenerating one from the seed would *reuse* it,
+/// defeating its purpose, so bootstrap runs without an OPK. The X3DH no-OPK
+/// replay surface is covered instead by one-time invite consumption (see
+/// [`PendingInvite`]).
 struct Prekeys {
     spk: SignedPrekey,
     pqpk: PqPrekey,
-    otp: OneTimePrekey,
+}
+
+/// Derive the identity and long-term prekeys from a 32-byte master seed, by
+/// seeding a CSPRNG and running proto's `generate()` in a fixed order. This is
+/// the contract recorded by [`GENERATE_VERSION`]: if proto ever changes how
+/// `generate()` draws from the RNG, the derived identity changes, so the version
+/// must bump and a stored node migrate. Pinned by `seed_derivation_is_stable`.
+fn derive_keys_from_seed(seed: &[u8; 32]) -> (IdentityKey, Prekeys) {
+    let mut rng = ChaCha20Rng::from_seed(*seed);
+    let identity = IdentityKey::generate(&mut rng);
+    let spk = SignedPrekey::generate(&mut rng);
+    let pqpk = PqPrekey::generate(&mut rng);
+    (identity, Prekeys { spk, pqpk })
 }
 
 /// A TOFU contact. Holds the peer's public identity (the Styx ID and safety
@@ -98,6 +117,9 @@ struct PendingInvite {
 pub struct Node {
     identity: Option<IdentityKey>,
     prekeys: Option<Prekeys>,
+    /// The root secret behind the identity + prekeys; persisted (encrypted) when
+    /// the node opts into storage, so the keys can be re-derived after a restart.
+    master_seed: Option<Zeroizing<[u8; 32]>>,
     contacts: Vec<Contact>,
     /// Invites minted by this node, awaiting (or having consumed) a first
     /// connection. See [`PendingInvite`].
@@ -109,6 +131,15 @@ pub struct Node {
     relays: Vec<String>,
     locked: bool,
     onion_address: Option<String>,
+    /// Where the encrypted-at-rest store lives. Set by the daemon at startup.
+    store_path: Option<PathBuf>,
+    /// The passphrase-derived key, held while the store is unlocked so re-saves
+    /// skip argon2. `Some` ⟺ persistence is enabled and active.
+    store_key: Option<StoreKey>,
+    /// A store file exists on disk but has not been unlocked yet (post-restart).
+    /// While true the identity is absent and commands point the user at
+    /// `styx unlock`.
+    awaiting_unlock: bool,
 }
 
 impl Node {
@@ -117,8 +148,23 @@ impl Node {
         Self::default()
     }
 
-    /// Handle one request, producing one reply. Pure in-memory; no I/O.
+    /// Handle one request, producing one reply. In-memory except that a command
+    /// which changes durable state re-seals the encrypted store when persistence
+    /// is active (and `persist` / `unlock`, which do their own argon2 + file I/O).
     pub fn handle(&mut self, cmd: Command) -> Response {
+        let persist_after = self.store_key.is_some() && is_persistent_mutator(&cmd);
+        let response = self.dispatch(cmd);
+        if persist_after && !matches!(response, Response::Error { .. }) {
+            if let Err(e) = self.save() {
+                return Response::Error {
+                    message: format!("state changed but could not be saved: {e}"),
+                };
+            }
+        }
+        response
+    }
+
+    fn dispatch(&mut self, cmd: Command) -> Response {
         match cmd {
             Command::Status => Response::Status(self.status()),
             Command::Init => self.init(),
@@ -161,10 +207,9 @@ impl Node {
                 safety_number,
             } => self.verify_confirm(&contact, &safety_number),
             Command::ContactRemove { contact } => self.remove_contact(&contact),
-            Command::Lock => {
-                self.locked = true;
-                Response::Ok
-            }
+            Command::Persist { passphrase } => self.persist(&passphrase),
+            Command::Unlock { passphrase } => self.unlock(&passphrase),
+            Command::Lock => self.lock(),
             Command::Stop => Response::Ok,
             // Live commands touch the relay (async I/O) and are dispatched via
             // [`Node::handle_live`]; they never reach the pure handler.
@@ -187,7 +232,7 @@ impl Node {
     fn status(&self) -> NodeStatus {
         NodeStatus {
             initialized: self.identity.is_some(),
-            locked: self.locked,
+            locked: self.locked || self.awaiting_unlock,
             onion_address: self.onion_address.clone(),
             relays: self.relays.len(),
             contacts: self.contacts.len(),
@@ -195,15 +240,28 @@ impl Node {
         }
     }
 
+    /// Tell the node where the encrypted store lives, and whether one already
+    /// exists (so it starts in the awaiting-unlock state). Called once by the
+    /// daemon at startup.
+    pub fn prepare_store(&mut self, path: PathBuf) {
+        self.awaiting_unlock = path.exists();
+        self.store_path = Some(path);
+    }
+
     fn init(&mut self) -> Response {
+        if self.awaiting_unlock {
+            return self.no_identity();
+        }
         if self.identity.is_none() {
-            let mut rng = os_rng();
-            self.identity = Some(IdentityKey::generate(&mut rng));
-            self.prekeys = Some(Prekeys {
-                spk: SignedPrekey::generate(&mut rng),
-                pqpk: PqPrekey::generate(&mut rng),
-                otp: OneTimePrekey::generate(&mut rng),
-            });
+            // Generate a master seed and derive the keys from it, so the identity
+            // can later be persisted (we store the seed, not the secret keys) and
+            // re-derived after a restart.
+            let mut seed = Zeroizing::new([0u8; 32]);
+            getrandom::getrandom(seed.as_mut()).expect("OS entropy source unavailable");
+            let (identity, prekeys) = derive_keys_from_seed(&seed);
+            self.identity = Some(identity);
+            self.prekeys = Some(prekeys);
+            self.master_seed = Some(seed);
         }
         self.show_id()
     }
@@ -211,7 +269,178 @@ impl Node {
     fn show_id(&self) -> Response {
         match &self.identity {
             Some(id) => Response::Id(derive_id(&id.public())),
-            None => not_initialized(),
+            None => self.no_identity(),
+        }
+    }
+
+    /// Enable encrypted-at-rest storage: seal the current durable state under
+    /// `passphrase`. Requires an initialized, unlocked node and a known store
+    /// path. The derived key is held so later saves skip argon2.
+    fn persist(&mut self, passphrase: &str) -> Response {
+        if self.identity.is_none() || self.master_seed.is_none() {
+            return self.no_identity();
+        }
+        if self.store_path.is_none() {
+            return Response::Error {
+                message: "no store location available on this system".to_string(),
+            };
+        }
+        let key = match StoreKey::new(passphrase.as_bytes()) {
+            Ok(k) => k,
+            Err(e) => {
+                return Response::Error {
+                    message: format!("could not derive store key: {e}"),
+                }
+            }
+        };
+        self.store_key = Some(key);
+        if let Err(e) = self.save() {
+            self.store_key = None; // not actually persisted
+            return Response::Error {
+                message: format!("could not write store: {e}"),
+            };
+        }
+        Response::Ok
+    }
+
+    /// Load and decrypt the on-disk store after a restart, re-deriving the
+    /// identity from the stored master seed and restoring contacts/config.
+    fn unlock(&mut self, passphrase: &str) -> Response {
+        let Some(path) = self.store_path.clone() else {
+            return Response::Error {
+                message: "no store location available on this system".to_string(),
+            };
+        };
+        let bytes = match store::read_file(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                return Response::Error {
+                    message: format!("no store to unlock: {e}"),
+                }
+            }
+        };
+        let key = match StoreKey::for_existing(passphrase.as_bytes(), &bytes) {
+            Ok(k) => k,
+            Err(e) => {
+                return Response::Error {
+                    message: format!("{e}"),
+                }
+            }
+        };
+        let data = match key.open(&bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                return Response::Error {
+                    message: format!("{e}"),
+                }
+            }
+        };
+        if data.generate_version != GENERATE_VERSION {
+            return Response::Error {
+                message: format!(
+                    "store was written by an incompatible key-derivation version \
+                     ({}, this build expects {GENERATE_VERSION}) — migration needed",
+                    data.generate_version
+                ),
+            };
+        }
+        self.load_from(data, key);
+        self.awaiting_unlock = false;
+        self.locked = false;
+        self.show_id()
+    }
+
+    /// Soft-lock. On a persistent node this drops the identity, seed, and store
+    /// key from RAM (recoverable with `unlock`); on a RAM-only node it just sets
+    /// the flag, since clearing an unpersisted identity would be irreversible.
+    fn lock(&mut self) -> Response {
+        if self.store_key.is_some() {
+            self.identity = None;
+            self.prekeys = None;
+            self.master_seed = None;
+            self.store_key = None;
+            self.contacts.clear();
+            self.pending_invites.clear();
+            self.incoming.clear();
+            self.awaiting_unlock = true;
+        }
+        self.locked = true;
+        Response::Ok
+    }
+
+    /// Restore in-RAM state from a decrypted store, re-deriving keys from the
+    /// seed. Malformed contact entries are skipped rather than aborting the load.
+    fn load_from(&mut self, mut data: StoreData, key: StoreKey) {
+        // `StoreData` zeroizes its seed on drop, so take fields out by `mem::take`
+        // rather than moving the whole value apart.
+        let seed = Zeroizing::new(data.master_seed);
+        let (identity, prekeys) = derive_keys_from_seed(&seed);
+        self.identity = Some(identity);
+        self.prekeys = Some(prekeys);
+        self.master_seed = Some(seed);
+        self.config = std::mem::take(&mut data.config).into_iter().collect();
+        self.relays = std::mem::take(&mut data.relays);
+        self.contacts = std::mem::take(&mut data.contacts)
+            .into_iter()
+            .filter_map(contact_from_persisted)
+            .collect();
+        self.pending_invites = std::mem::take(&mut data.pending_invites)
+            .into_iter()
+            .map(|p| PendingInvite {
+                inbox: Inbox {
+                    recv_id: QueueId(p.recv_id),
+                    recv_auth: p.recv_auth,
+                    send_id: QueueId(p.send_id),
+                    send_auth: p.send_auth,
+                },
+                created: false,
+            })
+            .collect();
+        self.store_key = Some(key);
+    }
+
+    /// Re-seal the durable state to disk. No-op unless persistence is active.
+    fn save(&self) -> Result<(), store::StoreError> {
+        let (Some(key), Some(path), Some(seed)) =
+            (&self.store_key, &self.store_path, &self.master_seed)
+        else {
+            return Ok(());
+        };
+        let data = StoreData {
+            generate_version: GENERATE_VERSION,
+            master_seed: **seed,
+            config: self
+                .config
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            relays: self.relays.clone(),
+            contacts: self.contacts.iter().map(contact_to_persisted).collect(),
+            pending_invites: self
+                .pending_invites
+                .iter()
+                .map(|p| PersistedInbox {
+                    recv_id: p.inbox.recv_id.0,
+                    recv_auth: p.inbox.recv_auth,
+                    send_id: p.inbox.send_id.0,
+                    send_auth: p.inbox.send_auth,
+                })
+                .collect(),
+        };
+        let sealed = key.seal(&data)?;
+        store::write_file(path, &sealed)
+    }
+
+    /// The right "no identity" error: distinguishes a fresh node (run `init`)
+    /// from a persistent one awaiting its passphrase (run `unlock`).
+    fn no_identity(&self) -> Response {
+        let message = if self.awaiting_unlock {
+            "locked — run `styx unlock` with your passphrase"
+        } else {
+            "not initialized — run `styx init` first"
+        };
+        Response::Error {
+            message: message.to_string(),
         }
     }
 
@@ -220,7 +449,7 @@ impl Node {
     /// with nowhere to deliver is useless).
     fn mint_invite(&mut self) -> Response {
         let (Some(id), Some(pk)) = (&self.identity, &self.prekeys) else {
-            return not_initialized();
+            return self.no_identity();
         };
         let Some(relay) = self.relays.first().cloned() else {
             return Response::Error {
@@ -231,12 +460,8 @@ impl Node {
         // is the bearer secret the invitee uses to post into our receive queue.
         let mut secret = [0u8; 32];
         getrandom::getrandom(&mut secret).expect("OS entropy source unavailable");
-        let bundle = PrekeyBundle::issue(
-            id,
-            &pk.spk.public(),
-            &pk.pqpk.public(),
-            Some(&pk.otp.public()),
-        );
+        // No OPK: see `Prekeys`. Replay is bounded by one-time invite consumption.
+        let bundle = PrekeyBundle::issue(id, &pk.spk.public(), &pk.pqpk.public(), None);
         let invite = match Invite::create(id, bundle, &relay, secret) {
             Ok(invite) => invite,
             Err(e) => {
@@ -318,7 +543,7 @@ impl Node {
     /// Show the safety numbers to compare. Does not change state.
     fn verify_show(&self, query: &str) -> Response {
         let Some(id) = &self.identity else {
-            return not_initialized();
+            return self.no_identity();
         };
         match self.find_contact(query) {
             Ok(i) => Response::Verify(VerifyInfo {
@@ -424,7 +649,7 @@ impl Node {
 
         // First contact: we must hold an invite (i.e. we added them).
         let Some(my_id) = self.identity.as_ref() else {
-            return not_initialized();
+            return self.no_identity();
         };
         let Some(invite) = self.contacts[i].invite.as_ref() else {
             return Response::Error {
@@ -530,22 +755,17 @@ impl Node {
                 continue;
             };
             let mut rng = os_rng();
-            // Nothing waiting yet, or a malformed/replayed frame: just skip.
-            if let Ok((conn, msgs)) = accept(
-                &mut relay,
-                &mut rng,
-                my_id,
-                &pk.spk,
-                &pk.pqpk,
-                Some(&pk.otp),
-                &inbox,
-            )
-            .await
+            // No OPK (see `Prekeys`). Nothing waiting, or a malformed/replayed
+            // frame: just skip.
+            if let Ok((conn, msgs)) =
+                accept(&mut relay, &mut rng, my_id, &pk.spk, &pk.pqpk, None, &inbox).await
             {
                 accepted.push((conn, msgs));
                 consumed.push(idx);
             }
         }
+        // A new contact / consumed invite is durable state — persist it.
+        let changed = !consumed.is_empty() || !accepted.is_empty();
         for idx in consumed.into_iter().rev() {
             self.pending_invites.remove(idx);
         }
@@ -569,6 +789,9 @@ impl Node {
                     session: Some(conn),
                 });
             }
+        }
+        if changed && self.store_key.is_some() {
+            let _ = self.save(); // best-effort in the background loop
         }
     }
 
@@ -620,13 +843,6 @@ impl Node {
     }
 }
 
-/// The "not initialized" error, shared by every command that needs the identity.
-fn not_initialized() -> Response {
-    Response::Error {
-        message: "not initialized — run `styx init` first".to_string(),
-    }
-}
-
 /// Strip all whitespace, for whitespace-insensitive safety-number comparison.
 fn normalize(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
@@ -642,6 +858,52 @@ fn contact_matches(contact: &Contact, query: &str) -> bool {
     styx_id
         .to_ascii_uppercase()
         .contains(&query.to_ascii_uppercase())
+}
+
+/// Does this command change durable state (so the store must be re-sealed)?
+/// `persist` / `unlock` manage the store themselves and are excluded.
+fn is_persistent_mutator(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::ConfigSet { .. }
+            | Command::ConfigUnset { .. }
+            | Command::RelayAdd { .. }
+            | Command::RelayRemove { .. }
+            | Command::Invite
+            | Command::ContactAdd { .. }
+            | Command::ContactName { .. }
+            | Command::ContactConfirm { .. }
+            | Command::ContactRemove { .. }
+    )
+}
+
+/// Project a contact to its persisted form (public material + local labels).
+fn contact_to_persisted(c: &Contact) -> PersistedContact {
+    PersistedContact {
+        identity: c.identity.to_wire().to_vec(),
+        petname: c.petname.clone(),
+        verified: c.verified,
+        invite: c.invite.as_ref().map(Invite::to_wire),
+    }
+}
+
+/// Rebuild a contact from its persisted form. Returns `None` (skipping the
+/// entry) if the stored public key or invite no longer parses — a corrupt entry
+/// must not abort the whole load. Sessions are never persisted, so `session` is
+/// always `None` here (the conversation re-handshakes on next contact).
+fn contact_from_persisted(p: PersistedContact) -> Option<Contact> {
+    let identity = IdentityPublicKey::from_wire(&p.identity).ok()?;
+    let invite = match p.invite {
+        Some(bytes) => Some(Invite::from_wire(&bytes).ok()?),
+        None => None,
+    };
+    Some(Contact {
+        identity,
+        petname: p.petname,
+        verified: p.verified,
+        invite,
+        session: None,
+    })
 }
 
 /// Dial the relay. TCP for now (the de-risk transport, §9a); §9c swaps this for
@@ -752,6 +1014,27 @@ pub async fn serve(node: Arc<Mutex<Node>>, mut listener: Listener) -> std::io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drift guard for the master-seed → identity contract (the weak point of
+    /// the persistence design): a fixed seed must always derive the same
+    /// identity, or a stored node would re-derive a *different* identity after a
+    /// proto change. If proto's `generate()` changes its RNG draw, this fails —
+    /// bump [`GENERATE_VERSION`] and add a migration. Same discipline as the
+    /// ML-KEM KAT drift-check.
+    #[test]
+    fn seed_derivation_is_stable() {
+        let seed = [0x42u8; 32];
+        let (id, _pk) = derive_keys_from_seed(&seed);
+        let info = derive_id(&id.public());
+        assert_eq!(info.styx_id, "STYX-8EA2-E56F-D1E9-B0BE-0970");
+        assert_eq!(
+            info.safety_number,
+            "36514 58735 53737 45246 02416 33160 58442 60787 39353 20823 54736 30575"
+        );
+        // Re-derivation is identical.
+        let (id2, _) = derive_keys_from_seed(&seed);
+        assert_eq!(id.public().to_wire(), id2.public().to_wire());
+    }
 
     #[test]
     fn status_before_and_after_init() {

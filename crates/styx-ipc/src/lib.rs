@@ -69,6 +69,13 @@ pub enum Command {
     /// `styx chat` polls this to drain newly-arrived messages. Returns the
     /// decrypted plaintexts buffered since the last poll, across all contacts.
     Poll,
+    /// `styx persist` — enable encrypted-at-rest storage: seal the node's
+    /// durable state to disk under `passphrase` (SPEC §14).
+    Persist { passphrase: String },
+    /// `styx unlock <passphrase>` — load and decrypt the on-disk store after a
+    /// restart, re-deriving the identity. Required before other commands when a
+    /// store exists.
+    Unlock { passphrase: String },
     /// `styx lock` — soft-lock: clear the in-RAM key.
     Lock,
     /// `styx stop` — orderly daemon shutdown.
@@ -312,6 +319,12 @@ mod tests {
             text: "hello".into(),
         });
         round_trip_command(&Command::Poll);
+        round_trip_command(&Command::Persist {
+            passphrase: "pw".into(),
+        });
+        round_trip_command(&Command::Unlock {
+            passphrase: "pw".into(),
+        });
         round_trip_command(&Command::Lock);
         round_trip_command(&Command::Stop);
     }

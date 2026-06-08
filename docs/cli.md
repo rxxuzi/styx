@@ -18,9 +18,15 @@ not running, the command asks once before starting it:
 
 ## Setup & identity
 
-    styx init                 first run — create your identity and local store
+    styx init                 first run — create your identity (RAM-only)
+    styx init --persist       also enable encrypted-at-rest storage (asks for a passphrase)
+    styx unlock [passphrase]  after a restart, decrypt the on-disk store
     styx id                   show your Styx ID and safety number
     styx invite               generate an invite (link + QR) to hand someone out of band
+
+By default Styx is RAM-only — nothing about your identity or contacts touches
+the disk. `styx init --persist` opts into encrypted-at-rest storage so they
+survive a restart; see [storage.md](storage.md).
 
 ## Contacts
 
@@ -88,9 +94,15 @@ mode (RAM-only | encrypted-at-rest), duress passphrase.
 
 ## Safety
 
-    styx lock                 soft lock — clear the in-RAM key. Reversible with the passphrase.
+    styx lock                 soft lock — clear the in-RAM key. On a persistent
+                              node, reversible with `styx unlock`.
     styx burn [-f|--force]    kill switch — crypto-shred everything. Irreversible.
                               Asks for confirmation; -f / --force skips it.
+
+On an encrypted-at-rest node, `lock` drops the identity and keys from RAM (the
+on-disk store stays) and `styx unlock` brings them back. On a RAM-only node
+`lock` is just a soft flag — there is no passphrase to recover from, so it does
+not discard the in-RAM identity.
 
 The CLI `burn` is for deliberately destroying this device's identity. The real
 panic path is a hotkey inside `styx chat` plus a duress passphrase (entering the
