@@ -66,6 +66,15 @@ daemon); Ctrl-D leaves the chat.
     styx relay add <onion>    add a relay
     styx relay rm <onion>     remove a relay
 
+These manage which relays *you* use. To *run* a relay (it is just a `styxd` in
+relay mode — untrusted, holds no keys, sees only opaque queue ids and fixed-size
+frames):
+
+    styxd --relay <bind-addr>     e.g. styxd --relay 127.0.0.1:9000
+
+The relay address you give to `styx relay add` is a TCP `host:port` for now;
+the onion-served relay lands later.
+
 ## Config
 
     styx config               show all settings

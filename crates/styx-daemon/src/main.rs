@@ -12,27 +12,35 @@ use tokio::sync::Mutex;
 use styx_daemon::ipc::{connect, Listener};
 use styx_daemon::node::{run_delivery_loop, serve, Node};
 use styx_daemon::paths::default_ipc_endpoint;
+use styx_daemon::{serve_relay, Relay, TcpListenerIncoming};
+
+const USAGE: &str = "usage: styxd [--detach] [--socket <endpoint>]\n   \
+                     or: styxd --relay <bind-addr>   (run an untrusted relay)";
 
 struct Args {
     endpoint: String,
     detach: bool,
+    /// Relay mode: serve queues on this bind address instead of running a node.
+    relay: Option<String>,
 }
 
 fn parse_args() -> Args {
     let mut endpoint = None;
     let mut detach = false;
+    let mut relay = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--detach" => detach = true,
             "--socket" => endpoint = args.next(),
+            "--relay" => relay = args.next(),
             "-h" | "--help" => {
-                println!("usage: styxd [--detach] [--socket <endpoint>]");
+                println!("{USAGE}");
                 std::process::exit(0);
             }
             other => {
                 eprintln!("styxd: unknown argument: {other}");
-                eprintln!("usage: styxd [--detach] [--socket <endpoint>]");
+                eprintln!("{USAGE}");
                 std::process::exit(2);
             }
         }
@@ -40,6 +48,7 @@ fn parse_args() -> Args {
     Args {
         endpoint: endpoint.unwrap_or_else(default_ipc_endpoint),
         detach,
+        relay,
     }
 }
 
@@ -59,7 +68,33 @@ fn main() {
         .enable_all()
         .build()
         .expect("build tokio runtime");
-    runtime.block_on(run(args.endpoint));
+    match args.relay {
+        Some(addr) => runtime.block_on(run_relay(addr)),
+        None => runtime.block_on(run(args.endpoint)),
+    }
+}
+
+/// Relay mode (SPEC §9.2): an untrusted relay is just a `styxd` serving message
+/// queues. It holds no keys and no node state — only opaque queue ids and
+/// fixed-size frames cross it. TCP for now (the de-risk transport, §9a); §9c
+/// runs the relay over an onion service.
+async fn run_relay(addr: String) {
+    use styx_daemon::Listener as _; // transport trait, for `local_addr`
+
+    let listener = match TcpListenerIncoming::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("styxd: cannot bind relay on {addr}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let bound = listener.local_addr().unwrap_or_else(|_| addr.clone());
+    eprintln!("styxd: relay serving on {bound}");
+    let relay = Arc::new(Mutex::new(Relay::new()));
+    if let Err(e) = serve_relay(relay, listener).await {
+        eprintln!("styxd: relay error: {e}");
+        std::process::exit(1);
+    }
 }
 
 async fn run(endpoint: String) {
