@@ -69,6 +69,14 @@ pub enum Command {
     /// `styx chat` polls this to drain newly-arrived messages. Returns the
     /// decrypted plaintexts buffered since the last poll, across all contacts.
     Poll,
+    /// `styx send <contact> <file>` — send a file. `path` is read by the daemon
+    /// (it shares the user's filesystem), chunked, and sent over the session.
+    SendFile { contact: String, path: String },
+    /// `styx files` — list received, fully-reassembled files.
+    Files,
+    /// `styx get <file-ref> [out]` — write a received file to `out` (an absolute
+    /// path the daemon writes to).
+    GetFile { file_ref: String, out: String },
     /// `styx persist` — enable encrypted-at-rest storage: seal the node's
     /// durable state to disk under `passphrase` (SPEC §14).
     Persist { passphrase: String },
@@ -109,6 +117,8 @@ pub enum Response {
     /// Reply to [`Command::Poll`]: messages decrypted since the last poll, in
     /// arrival order (possibly empty).
     Messages(Vec<Message>),
+    /// Reply to [`Command::Files`]: received files available to fetch.
+    Files(Vec<FileInfo>),
     /// The command failed; `message` is human-readable and carries no key
     /// material or message content.
     Error { message: String },
@@ -161,6 +171,17 @@ pub struct Message {
     pub from_styx_id: String,
     pub from_petname: Option<String>,
     pub text: String,
+}
+
+/// One received file, as listed by `styx files`. Carries no content — fetch the
+/// bytes with `styx get <file_ref>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileInfo {
+    pub file_ref: String,
+    pub from_styx_id: String,
+    pub from_petname: Option<String>,
+    pub name: String,
+    pub size: u64,
 }
 
 /// Maximum encoded IPC message size. Bounds the reader's allocation against a
@@ -319,6 +340,15 @@ mod tests {
             text: "hello".into(),
         });
         round_trip_command(&Command::Poll);
+        round_trip_command(&Command::SendFile {
+            contact: "alice".into(),
+            path: "/tmp/x".into(),
+        });
+        round_trip_command(&Command::Files);
+        round_trip_command(&Command::GetFile {
+            file_ref: "ab12".into(),
+            out: "/tmp/out".into(),
+        });
         round_trip_command(&Command::Persist {
             passphrase: "pw".into(),
         });
@@ -364,6 +394,13 @@ mod tests {
             from_styx_id: "STYX-AABB".into(),
             from_petname: Some("Alice".into()),
             text: "hi there".into(),
+        }]));
+        round_trip_response(&Response::Files(vec![FileInfo {
+            file_ref: "ab12".into(),
+            from_styx_id: "STYX-AABB".into(),
+            from_petname: None,
+            name: "doc.txt".into(),
+            size: 4096,
         }]));
         round_trip_response(&Response::Error {
             message: "nope".into(),

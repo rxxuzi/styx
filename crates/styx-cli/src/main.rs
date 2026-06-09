@@ -82,6 +82,8 @@ enum Cmd {
     },
     /// Send a file.
     Send { contact: String, file: PathBuf },
+    /// List received files.
+    Files,
     /// Download a received file.
     Get {
         file_ref: String,
@@ -249,9 +251,24 @@ async fn run(cli: Cli, endpoint: String) -> CliResult {
             daemon_call(&endpoint, IpcCommand::ContactRemove { contact }, cli.json).await
         }
 
+        // ---- files (wired to the daemon) ----
+        Cmd::Send { contact, file } => {
+            let path = std::fs::canonicalize(&file)
+                .map_err(|e| format!("cannot open {}: {e}", file.display()))?;
+            daemon_call(
+                &endpoint,
+                IpcCommand::SendFile {
+                    contact,
+                    path: path.to_string_lossy().into_owned(),
+                },
+                cli.json,
+            )
+            .await
+        }
+        Cmd::Files => daemon_call(&endpoint, IpcCommand::Files, cli.json).await,
+        Cmd::Get { file_ref, out } => get_file(&endpoint, file_ref, out, cli.json).await,
+
         // ---- not yet implemented (clean message) ----
-        Cmd::Send { .. } => not_yet_ok("file send"),
-        Cmd::Get { .. } => not_yet_ok("file download"),
         Cmd::Burn { .. } => not_yet_ok("burn (crypto-shred)"),
         Cmd::Completions { .. } => not_yet_ok("shell completions"),
 
@@ -293,6 +310,38 @@ async fn daemon_call(endpoint: &str, command: IpcCommand, json: bool) -> CliResu
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// `styx get <ref> [out]`: resolve the output path (default = the original name
+/// in the current directory, looked up from `styx files`) and ask the daemon to
+/// write the file there.
+async fn get_file(endpoint: &str, file_ref: String, out: Option<PathBuf>, json: bool) -> CliResult {
+    let cwd = std::env::current_dir()?;
+    let target = match out {
+        Some(p) if p.is_absolute() => p,
+        Some(p) => cwd.join(p),
+        None => {
+            // Default to the original filename, learned from the file list.
+            let name = match daemon_request(endpoint, IpcCommand::Files).await? {
+                Response::Files(files) => files
+                    .into_iter()
+                    .find(|f| f.file_ref == file_ref)
+                    .map(|f| f.name),
+                _ => None,
+            };
+            let name = name.ok_or_else(|| format!("no such received file: {file_ref}"))?;
+            cwd.join(name)
+        }
+    };
+    daemon_call(
+        endpoint,
+        IpcCommand::GetFile {
+            file_ref,
+            out: target.to_string_lossy().into_owned(),
+        },
+        json,
+    )
+    .await
 }
 
 /// `styx init --persist`: create the identity, then enable encrypted-at-rest
@@ -472,6 +521,16 @@ fn print_response(response: &Response, json: bool) -> CliResult {
         Response::Messages(msgs) => {
             for m in msgs {
                 print_incoming(m);
+            }
+        }
+        Response::Files(files) => {
+            if files.is_empty() {
+                println!("(no received files)");
+            } else {
+                for f in files {
+                    let who = f.from_petname.as_deref().unwrap_or(&f.from_styx_id);
+                    println!("{}  {}  ({} bytes)  from {who}", f.file_ref, f.name, f.size);
+                }
             }
         }
         Response::Error { message } => eprintln!("error: {message}"),

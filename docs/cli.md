@@ -63,8 +63,18 @@ daemon); Ctrl-D leaves the chat.
 
 ## Files
 
-    styx send <c> <file>      send a file
-    styx get <file-ref> [out] download a received file
+    styx send <c> <file>      send a file (needs an established session)
+    styx files                list received files (ref, name, size, sender)
+    styx get <file-ref> [out] write a received file to disk (default: its name
+                              in the current directory)
+
+A file is split into fixed-size chunks and sent over the same encrypted session
+as chat, so on the wire a transfer is indistinguishable from a long
+conversation. Send a message to a contact first to establish the session, then
+`styx send`. The recipient sees a "[file received]" note (e.g. in `styx chat`),
+lists pending files with `styx files`, and saves one with `styx get <ref>`.
+Received files live in RAM only and are lost if the daemon stops before you
+`get` them.
 
 ## Relays
 

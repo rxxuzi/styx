@@ -20,7 +20,7 @@ use rand_core::CryptoRng;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
-use styx_ipc::{Command, ContactInfo, IdInfo, Message, NodeStatus, Response, VerifyInfo};
+use styx_ipc::{Command, ContactInfo, FileInfo, IdInfo, Message, NodeStatus, Response, VerifyInfo};
 use styx_proto::keys::{IdentityKey, IdentityPublicKey, PqPrekey, PrekeyBundle, SignedPrekey};
 
 use crate::conn::{accept, create_inbox, initiate, queue_id_from_secret, Connection, Inbox};
@@ -30,7 +30,13 @@ use crate::relay::{
     create_queue, AuthSecret, QueueId, RelayError, RelayWireError, AUTH_LEN, QUEUE_ID_LEN,
 };
 use crate::store::{self, PersistedContact, PersistedInbox, StoreData, StoreKey, GENERATE_VERSION};
+use crate::transfer::{self, AppMessage, Assemblies, Assembly};
 use crate::transport::{TcpTransport, Transport};
+
+/// Reject a file whose metadata claims more than this (256 MiB default, SPEC
+/// §13), so a hostile `chunks` count cannot make us allocate unboundedly.
+const MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_CHUNKS: u64 = MAX_FILE_SIZE / transfer::CHUNK_DATA_LEN as u64 + 1;
 
 /// Base64 (standard alphabet) for the opaque invite string. A pragmatic
 /// encoding until the `styx://invite/v1/...` form lands; the bytes are
@@ -100,6 +106,15 @@ impl Contact {
     }
 }
 
+/// A fully reassembled, integrity-checked incoming file held in RAM until the
+/// user fetches it with `styx get`. Ephemeral — not persisted.
+struct ReceivedFile {
+    file_ref: String,
+    from: IdentityPublicKey,
+    name: String,
+    data: Vec<u8>,
+}
+
 /// A receive queue this node created for an invite it minted, waiting for the
 /// invitee's first connection. [`Node::poll_once`] creates it on the relay
 /// lazily and accepts inbound connections on it; once a connection is accepted
@@ -127,6 +142,10 @@ pub struct Node {
     /// Decrypted messages received since the last [`Command::Poll`], with the
     /// sender's identity. Drained by polling; never written to disk.
     incoming: Vec<(IdentityPublicKey, Vec<u8>)>,
+    /// In-progress file receptions, keyed by (peer, file id). RAM-only.
+    assemblies: Assemblies,
+    /// Fully received files, awaiting `styx get`. RAM-only and ephemeral.
+    received_files: Vec<ReceivedFile>,
     config: BTreeMap<String, String>,
     relays: Vec<String>,
     locked: bool,
@@ -211,23 +230,26 @@ impl Node {
                 safety_number,
             } => self.verify_confirm(&contact, &safety_number),
             Command::ContactRemove { contact } => self.remove_contact(&contact),
+            Command::Files => Response::Files(self.list_files()),
+            Command::GetFile { file_ref, out } => self.get_file(&file_ref, &out),
             Command::Persist { passphrase } => self.persist(&passphrase),
             Command::Unlock { passphrase } => self.unlock(&passphrase),
             Command::Lock => self.lock(),
             Command::Stop => Response::Ok,
             // Live commands touch the relay (async I/O) and are dispatched via
             // [`Node::handle_live`]; they never reach the pure handler.
-            Command::Send { .. } | Command::Poll => Response::Error {
+            Command::Send { .. } | Command::Poll | Command::SendFile { .. } => Response::Error {
                 message: "internal: relay command routed to the sync handler".to_string(),
             },
         }
     }
 
-    /// Handle a command that needs relay I/O (`Send` / `Poll`). Everything else
-    /// goes through the pure [`Node::handle`].
+    /// Handle a command that needs relay I/O (`Send` / `SendFile` / `Poll`).
+    /// Everything else goes through the pure [`Node::handle`].
     pub async fn handle_live(&mut self, cmd: Command) -> Response {
         match cmd {
             Command::Send { contact, text } => self.send_message(&contact, &text).await,
+            Command::SendFile { contact, path } => self.send_file(&contact, &path).await,
             Command::Poll => Response::Messages(self.drain_incoming()),
             other => self.handle(other),
         }
@@ -662,11 +684,14 @@ impl Node {
             }
         };
         let mut rng = os_rng();
+        // Application envelope: a chat message rides as a tagged ratchet frame,
+        // so it is the same on the wire as a file chunk (§13 indistinguishability).
+        let wrapped = transfer::encode_text(text.as_bytes());
 
         // Steady state: send over the live ratchet.
         if self.contacts[i].session.is_some() {
             let conn = self.contacts[i].session.as_mut().expect("checked is_some");
-            return match conn.send(&mut relay, &mut rng, text.as_bytes()).await {
+            return match conn.send(&mut relay, &mut rng, &wrapped).await {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error {
                     message: format!("send failed: {e}"),
@@ -693,16 +718,7 @@ impl Node {
                 }
             }
         };
-        let conn = match initiate(
-            &mut relay,
-            &mut rng,
-            my_id,
-            invite,
-            &my_inbox,
-            text.as_bytes(),
-        )
-        .await
-        {
+        let conn = match initiate(&mut relay, &mut rng, my_id, invite, &my_inbox, &wrapped).await {
             Ok(c) => c,
             Err(e) => {
                 return Response::Error {
@@ -801,7 +817,7 @@ impl Node {
         for (conn, msgs) in accepted {
             let peer = *conn.peer_identity();
             for m in msgs {
-                self.incoming.push((peer, m));
+                self.ingest(peer, &m);
             }
             if let Some(c) = self
                 .contacts
@@ -835,6 +851,7 @@ impl Node {
             .filter(|(_, c)| c.session.is_some())
             .map(|(i, _)| i)
             .collect();
+        let mut received: Vec<(IdentityPublicKey, Vec<u8>)> = Vec::new();
         for idx in with_session {
             let Ok(mut relay) = dial_relay(addr, &onion).await else {
                 continue;
@@ -846,9 +863,74 @@ impl Node {
             };
             if let Ok(msgs) = conn.receive(&mut relay, &mut rng).await {
                 for m in msgs {
-                    self.incoming.push((peer, m));
+                    received.push((peer, m));
                 }
             }
+        }
+        for (peer, m) in received {
+            self.ingest(peer, &m);
+        }
+    }
+
+    /// Route one decrypted application message: a chat text goes to the poll
+    /// buffer; file frames feed reassembly, and a completed file is surfaced as
+    /// a note plus an entry for `styx files` / `styx get`.
+    fn ingest(&mut self, peer: IdentityPublicKey, raw: &[u8]) {
+        match transfer::decode(raw) {
+            Some(AppMessage::Text(text)) => self.incoming.push((peer, text)),
+            Some(AppMessage::FileMeta(meta)) => {
+                // Bound a hostile chunk count / size before allocating.
+                if meta.size > MAX_FILE_SIZE || u64::from(meta.chunks) > MAX_CHUNKS {
+                    return;
+                }
+                let key = (peer.to_wire().to_vec(), meta.file_id);
+                let asm = Assembly::new(meta);
+                if asm.is_complete() {
+                    self.complete_file(peer, &key.1, &asm);
+                } else {
+                    self.assemblies.insert(key, asm);
+                }
+            }
+            Some(AppMessage::FileChunk {
+                file_id,
+                index,
+                data,
+            }) => {
+                let key = (peer.to_wire().to_vec(), file_id);
+                let Some(asm) = self.assemblies.get_mut(&key) else {
+                    return; // chunk for an unknown / already-finished file
+                };
+                asm.add(index, data);
+                if asm.is_complete() {
+                    let asm = self.assemblies.remove(&key).expect("just had it");
+                    self.complete_file(peer, &file_id, &asm);
+                }
+            }
+            None => {} // unknown tag / malformed — skip
+        }
+    }
+
+    /// Finalize a received file: verify integrity, then either store it for
+    /// fetching or, on a failed check, drop it. Either way leave a note in the
+    /// poll buffer so the user sees what happened.
+    fn complete_file(&mut self, peer: IdentityPublicKey, file_id: &[u8; 16], asm: &Assembly) {
+        let name = asm.meta().name.clone();
+        let reference = transfer::file_ref(file_id);
+        if let Some(data) = asm.finish() {
+            let note = format!(
+                "[file received] {name} ({} bytes) — styx get {reference}",
+                data.len()
+            );
+            self.received_files.push(ReceivedFile {
+                file_ref: reference,
+                from: peer,
+                name,
+                data,
+            });
+            self.incoming.push((peer, note.into_bytes()));
+        } else {
+            let note = format!("[file discarded] {name} failed its integrity check");
+            self.incoming.push((peer, note.into_bytes()));
         }
     }
 
@@ -870,6 +952,118 @@ impl Node {
                 }
             })
             .collect()
+    }
+
+    /// Send a file to a contact over an already-established session (`styx send`).
+    /// Chunks the file and posts the metadata frame plus each chunk as ordinary
+    /// ratchet frames. Requires a live session — send a message first to start
+    /// one.
+    async fn send_file(&mut self, query: &str, path: &str) -> Response {
+        if self.locked {
+            return Response::Error {
+                message: "node is locked — unlock first".to_string(),
+            };
+        }
+        let i = match self.find_contact(query) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        if self.contacts[i].session.is_none() {
+            return Response::Error {
+                message: "no session yet — send a message to this contact first".to_string(),
+            };
+        }
+        let Some(addr) = self.relays.first().cloned() else {
+            return Response::Error {
+                message: "configure a relay first: styx relay add <onion>".to_string(),
+            };
+        };
+
+        // Read + chunk the file before any relay I/O.
+        let data = match std::fs::read(path) {
+            Ok(d) => d,
+            Err(e) => {
+                return Response::Error {
+                    message: format!("cannot read {path}: {e}"),
+                }
+            }
+        };
+        if data.len() as u64 > MAX_FILE_SIZE {
+            return Response::Error {
+                message: format!("file too large (max {MAX_FILE_SIZE} bytes)"),
+            };
+        }
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map_or_else(|| "file".to_string(), |n| n.to_string_lossy().into_owned());
+        let mut file_id = [0u8; transfer::FILE_ID_LEN];
+        getrandom::getrandom(&mut file_id).expect("OS entropy source unavailable");
+        let (meta, chunk_frames) = transfer::prepare_file(file_id, name, &data);
+
+        let onion = self.ensure_onion(&addr).await;
+        let mut relay = match dial_relay(&addr, &onion).await {
+            Ok(s) => s,
+            Err(e) => {
+                return Response::Error {
+                    message: format!("relay unreachable: {e}"),
+                }
+            }
+        };
+        let mut rng = os_rng();
+        let conn = self.contacts[i].session.as_mut().expect("checked is_some");
+
+        if let Err(e) = conn
+            .send(&mut relay, &mut rng, &transfer::encode_meta(&meta))
+            .await
+        {
+            return Response::Error {
+                message: format!("send failed (metadata): {e}"),
+            };
+        }
+        for frame in &chunk_frames {
+            if let Err(e) = conn.send(&mut relay, &mut rng, frame).await {
+                return Response::Error {
+                    message: format!("send failed (chunk): {e}"),
+                };
+            }
+        }
+        Response::Ok
+    }
+
+    /// Files fully received and awaiting `styx get`.
+    fn list_files(&self) -> Vec<FileInfo> {
+        self.received_files
+            .iter()
+            .map(|f| {
+                let petname = self
+                    .contacts
+                    .iter()
+                    .find(|c| c.identity.to_wire() == f.from.to_wire())
+                    .and_then(|c| c.petname.clone());
+                FileInfo {
+                    file_ref: f.file_ref.clone(),
+                    from_styx_id: derive_id(&f.from).styx_id,
+                    from_petname: petname,
+                    name: f.name.clone(),
+                    size: f.data.len() as u64,
+                }
+            })
+            .collect()
+    }
+
+    /// Write a received file to `out`. The file stays available for re-fetching.
+    fn get_file(&self, file_ref: &str, out: &str) -> Response {
+        let Some(file) = self.received_files.iter().find(|f| f.file_ref == file_ref) else {
+            return Response::Error {
+                message: format!("no such received file: {file_ref}"),
+            };
+        };
+        match std::fs::write(out, &file.data) {
+            Ok(()) => Response::Ok,
+            Err(e) => Response::Error {
+                message: format!("cannot write {out}: {e}"),
+            },
+        }
     }
 }
 
@@ -1129,7 +1323,9 @@ pub async fn serve(node: Arc<Mutex<Node>>, mut listener: Listener) -> std::io::R
         let response = {
             let mut node = node.lock().await;
             match cmd {
-                Command::Send { .. } | Command::Poll => node.handle_live(cmd).await,
+                Command::Send { .. } | Command::Poll | Command::SendFile { .. } => {
+                    node.handle_live(cmd).await
+                }
                 other => node.handle(other),
             }
         };

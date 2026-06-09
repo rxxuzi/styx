@@ -26,6 +26,7 @@ pub mod paths;
 pub mod relay;
 pub mod session;
 pub mod store;
+pub mod transfer;
 pub mod transport;
 
 pub use conn::{accept, create_inbox, initiate, ConnError, ConnRequest, Connection, Inbox};
