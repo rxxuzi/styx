@@ -136,7 +136,9 @@ mode (RAM-only | encrypted-at-rest), duress passphrase.
 
     styx lock                 soft lock — clear the in-RAM key. On a persistent
                               node, reversible with `styx unlock`.
-    styx burn [-f|--force]    kill switch — crypto-shred everything. Irreversible.
+    styx duress [passphrase]  set/clear a duress passphrase (empty clears it).
+                              Prompts if not given.
+    styx burn [-f|--force]    kill switch — wipe everything. Irreversible.
                               Asks for confirmation; -f / --force skips it.
 
 On an encrypted-at-rest node, `lock` drops the identity and keys from RAM (the
@@ -144,10 +146,17 @@ on-disk store stays) and `styx unlock` brings them back. On a RAM-only node
 `lock` is just a soft flag — there is no passphrase to recover from, so it does
 not discard the in-RAM identity.
 
-The CLI `burn` is for deliberately destroying this device's identity. The real
-panic path is a hotkey inside `styx chat` plus a duress passphrase (entering the
-duress passphrase silently triggers a full burn). `lock` is the reversible step
-before it.
+`styx burn` deliberately destroys this device's identity and all local data: it
+deletes the on-disk store and wipes the keys from RAM, then leaves you
+uninitialized. It cannot be undone.
+
+A **duress passphrase** is the coercion escape hatch. Set one with `styx duress`
+on an encrypted-at-rest node. Then, if someone forces you to unlock, entering the
+duress passphrase (instead of the real one) silently wipes the store and comes up
+as a fresh, empty account — so it looks like you complied and simply have nothing
+saved. The real passphrase still unlocks normally. (Recovering the duress
+passphrase offline only lets an attacker trigger destruction, never read
+anything.)
 
 ## Global flags
 

@@ -101,6 +101,9 @@ enum Cmd {
     },
     /// Soft lock — clear the in-RAM key.
     Lock,
+    /// Set or clear the duress passphrase (entering it at unlock wipes instead
+    /// of unlocking). Prompts if not given; an empty value clears it.
+    Duress { passphrase: Option<String> },
     /// Kill switch — crypto-shred everything (irreversible).
     Burn {
         #[arg(short, long)]
@@ -268,8 +271,37 @@ async fn run(cli: Cli, endpoint: String) -> CliResult {
         Cmd::Files => daemon_call(&endpoint, IpcCommand::Files, cli.json).await,
         Cmd::Get { file_ref, out } => get_file(&endpoint, file_ref, out, cli.json).await,
 
+        // ---- safety (wired to the daemon) ----
+        Cmd::Duress { passphrase } => {
+            let passphrase = if let Some(p) = passphrase {
+                p
+            } else {
+                let p1 = rpassword::prompt_password("Duress passphrase (empty to clear): ")?;
+                if !p1.is_empty() && p1 != rpassword::prompt_password("Confirm: ")? {
+                    return Err("passphrases do not match".into());
+                }
+                p1
+            };
+            daemon_call(&endpoint, IpcCommand::SetDuress { passphrase }, cli.json).await
+        }
+        Cmd::Burn { force } => {
+            if !force {
+                eprint!(
+                    "This irreversibly destroys this device's identity and all local \
+                     data. Type 'burn' to confirm: "
+                );
+                std::io::stderr().flush()?;
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                if line.trim() != "burn" {
+                    eprintln!("aborted");
+                    return Ok(());
+                }
+            }
+            daemon_call(&endpoint, IpcCommand::Burn, cli.json).await
+        }
+
         // ---- not yet implemented (clean message) ----
-        Cmd::Burn { .. } => not_yet_ok("burn (crypto-shred)"),
         Cmd::Completions { .. } => not_yet_ok("shell completions"),
 
         // ---- dev demos (real proto stack) ----

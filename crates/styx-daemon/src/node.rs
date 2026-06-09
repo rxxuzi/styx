@@ -155,6 +155,10 @@ pub struct Node {
     /// The passphrase-derived key, held while the store is unlocked so re-saves
     /// skip argon2. `Some` ⟺ persistence is enabled and active.
     store_key: Option<StoreKey>,
+    /// The duress guard written into the store header (a marker sealed under the
+    /// duress passphrase, or random if none). `Some` whenever persistence is
+    /// active; updated by `styx duress`.
+    duress: Option<store::Duress>,
     /// A store file exists on disk but has not been unlocked yet (post-restart).
     /// While true the identity is absent and commands point the user at
     /// `styx unlock`.
@@ -234,6 +238,8 @@ impl Node {
             Command::GetFile { file_ref, out } => self.get_file(&file_ref, &out),
             Command::Persist { passphrase } => self.persist(&passphrase),
             Command::Unlock { passphrase } => self.unlock(&passphrase),
+            Command::SetDuress { passphrase } => self.set_duress(&passphrase),
+            Command::Burn => self.burn(),
             Command::Lock => self.lock(),
             Command::Stop => Response::Ok,
             // Live commands touch the relay (async I/O) and are dispatched via
@@ -342,8 +348,40 @@ impl Node {
             }
         };
         self.store_key = Some(key);
+        self.duress = Some(store::Duress::none()); // no duress passphrase yet
         if let Err(e) = self.save() {
             self.store_key = None; // not actually persisted
+            self.duress = None;
+            return Response::Error {
+                message: format!("could not write store: {e}"),
+            };
+        }
+        Response::Ok
+    }
+
+    /// Set or clear the duress passphrase (`styx duress`). Entering it at unlock
+    /// wipes the node instead of unlocking. An empty passphrase clears it.
+    /// Requires an unlocked, persistent node.
+    fn set_duress(&mut self, passphrase: &str) -> Response {
+        if self.store_key.is_none() {
+            return Response::Error {
+                message: "enable persistence first: styx init --persist".to_string(),
+            };
+        }
+        let duress = if passphrase.is_empty() {
+            store::Duress::none()
+        } else {
+            match store::Duress::set(passphrase.as_bytes()) {
+                Ok(d) => d,
+                Err(e) => {
+                    return Response::Error {
+                        message: format!("could not set duress passphrase: {e}"),
+                    }
+                }
+            }
+        };
+        self.duress = Some(duress);
+        if let Err(e) = self.save() {
             return Response::Error {
                 message: format!("could not write store: {e}"),
             };
@@ -352,7 +390,9 @@ impl Node {
     }
 
     /// Load and decrypt the on-disk store after a restart, re-deriving the
-    /// identity from the stored master seed and restoring contacts/config.
+    /// identity from the stored master seed and restoring contacts/config. If the
+    /// *duress* passphrase is entered, wipe instead and present a fresh, empty
+    /// node — so it looks like an unlocked account with nothing in it.
     fn unlock(&mut self, passphrase: &str) -> Response {
         let Some(path) = self.store_path.clone() else {
             return Response::Error {
@@ -367,35 +407,61 @@ impl Node {
                 }
             }
         };
-        let key = match StoreKey::for_existing(passphrase.as_bytes(), &bytes) {
-            Ok(k) => k,
-            Err(e) => {
-                return Response::Error {
-                    message: format!("{e}"),
+        match store::open(passphrase.as_bytes(), &bytes) {
+            Ok(store::Opened::Unlocked(u)) => {
+                let store::UnlockedStore { data, key, duress } = *u;
+                if data.generate_version != GENERATE_VERSION {
+                    return Response::Error {
+                        message: format!(
+                            "store was written by an incompatible key-derivation version \
+                             ({}, this build expects {GENERATE_VERSION}) — migration needed",
+                            data.generate_version
+                        ),
+                    };
                 }
+                self.load_from(data, key, duress);
+                self.awaiting_unlock = false;
+                self.locked = false;
+                self.show_id()
             }
-        };
-        let data = match key.open(&bytes) {
-            Ok(d) => d,
-            Err(e) => {
-                return Response::Error {
-                    message: format!("{e}"),
-                }
+            // Duress: silently wipe, then come up as a fresh empty (RAM-only)
+            // identity, so a coercer sees a working but empty account.
+            Ok(store::Opened::Duress) => {
+                self.burn();
+                self.init()
             }
-        };
-        if data.generate_version != GENERATE_VERSION {
-            return Response::Error {
-                message: format!(
-                    "store was written by an incompatible key-derivation version \
-                     ({}, this build expects {GENERATE_VERSION}) — migration needed",
-                    data.generate_version
-                ),
-            };
+            Ok(store::Opened::Wrong) => Response::Error {
+                message: "wrong passphrase".to_string(),
+            },
+            Err(e) => Response::Error {
+                message: format!("{e}"),
+            },
         }
-        self.load_from(data, key);
-        self.awaiting_unlock = false;
+    }
+
+    /// Kill switch (`styx burn`): irreversibly drop all secrets from RAM and
+    /// delete the on-disk store. The node returns to an uninitialized state.
+    fn burn(&mut self) -> Response {
+        if let Some(path) = &self.store_path {
+            store::delete_file(path);
+        }
+        // Drop every secret and all state; keep only the store path so the user
+        // can `init` again. `Zeroizing`/`ZeroizeOnDrop` wipe key bytes on drop.
+        self.identity = None;
+        self.prekeys = None;
+        self.master_seed = None;
+        self.store_key = None;
+        self.duress = None;
+        self.contacts.clear();
+        self.pending_invites.clear();
+        self.incoming.clear();
+        self.assemblies.clear();
+        self.received_files.clear();
+        self.config.clear();
+        self.relays.clear();
         self.locked = false;
-        self.show_id()
+        self.awaiting_unlock = false;
+        Response::Ok
     }
 
     /// Soft-lock. On a persistent node this drops the identity, seed, and store
@@ -407,9 +473,12 @@ impl Node {
             self.prekeys = None;
             self.master_seed = None;
             self.store_key = None;
+            self.duress = None;
             self.contacts.clear();
             self.pending_invites.clear();
             self.incoming.clear();
+            self.assemblies.clear();
+            self.received_files.clear();
             self.awaiting_unlock = true;
         }
         self.locked = true;
@@ -418,7 +487,7 @@ impl Node {
 
     /// Restore in-RAM state from a decrypted store, re-deriving keys from the
     /// seed. Malformed contact entries are skipped rather than aborting the load.
-    fn load_from(&mut self, mut data: StoreData, key: StoreKey) {
+    fn load_from(&mut self, mut data: StoreData, key: StoreKey, duress: store::Duress) {
         // `StoreData` zeroizes its seed on drop, so take fields out by `mem::take`
         // rather than moving the whole value apart.
         let seed = Zeroizing::new(data.master_seed);
@@ -445,13 +514,17 @@ impl Node {
             })
             .collect();
         self.store_key = Some(key);
+        self.duress = Some(duress);
     }
 
     /// Re-seal the durable state to disk. No-op unless persistence is active.
     fn save(&self) -> Result<(), store::StoreError> {
-        let (Some(key), Some(path), Some(seed)) =
-            (&self.store_key, &self.store_path, &self.master_seed)
-        else {
+        let (Some(key), Some(path), Some(seed), Some(duress)) = (
+            &self.store_key,
+            &self.store_path,
+            &self.master_seed,
+            &self.duress,
+        ) else {
             return Ok(());
         };
         let data = StoreData {
@@ -475,7 +548,7 @@ impl Node {
                 })
                 .collect(),
         };
-        let sealed = key.seal(&data)?;
+        let sealed = key.seal(duress, &data)?;
         store::write_file(path, &sealed)
     }
 

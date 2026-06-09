@@ -45,12 +45,19 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// File magic: `SXST` (a Styx store file).
 const MAGIC: [u8; 4] = *b"SXST";
-/// On-disk layout version. Bump when the byte layout below changes.
-const FORMAT_VERSION: u8 = 1;
+/// On-disk layout version. v2 adds the duress guard. Bump when the byte layout
+/// below changes.
+const FORMAT_VERSION: u8 = 2;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const KEY_LEN: usize = 32;
-const HEADER_LEN: usize = MAGIC.len() + 1 + SALT_LEN + NONCE_LEN;
+/// Marker sealed under the duress key; opening it proves the duress passphrase.
+const DURESS_MARKER: [u8; 16] = *b"styx-duress-v1!!";
+/// Sealed-marker length: the 16-byte marker plus the 16-byte AEAD tag.
+const DURESS_BOX_LEN: usize = DURESS_MARKER.len() + 16;
+/// Duress guard on disk: salt(16) + nonce(24) + sealed marker(32).
+const DURESS_LEN: usize = SALT_LEN + NONCE_LEN + DURESS_BOX_LEN;
+const HEADER_LEN: usize = MAGIC.len() + 1 + SALT_LEN + DURESS_LEN + NONCE_LEN;
 
 /// Argon2id cost parameters (conservative): 64 MiB memory, 3 iterations, 1 lane.
 const ARGON_MEM_KIB: u32 = 64 * 1024;
@@ -172,18 +179,8 @@ impl StoreKey {
         Ok(Self { key, salt })
     }
 
-    /// Derive the key for an existing store, using the salt stored in its header.
-    ///
-    /// # Errors
-    /// [`StoreError::BadFormat`] on a bad header, [`StoreError::Kdf`] if argon2
-    /// fails.
-    pub fn for_existing(passphrase: &[u8], bytes: &[u8]) -> Result<Self, StoreError> {
-        let salt = salt_of(bytes)?;
-        let key = derive_key(passphrase, &salt)?;
-        Ok(Self { key, salt })
-    }
-
-    /// Seal `data` to the full on-disk bytes (fresh nonce, the held salt).
+    /// Seal `data` plus the duress guard to the full on-disk bytes (fresh nonce,
+    /// the held salt).
     ///
     /// # Errors
     /// [`StoreError::Codec`] / [`StoreError::Decrypt`] on serialization / AEAD
@@ -191,7 +188,7 @@ impl StoreKey {
     ///
     /// # Panics
     /// If the OS entropy source is unavailable.
-    pub fn seal(&self, data: &StoreData) -> Result<Vec<u8>, StoreError> {
+    pub fn seal(&self, duress: &Duress, data: &StoreData) -> Result<Vec<u8>, StoreError> {
         let mut nonce = [0u8; NONCE_LEN];
         getrandom::getrandom(&mut nonce).expect("OS entropy source unavailable");
         let cipher = XChaCha20Poly1305::new(Key::from_slice(self.key.as_ref()));
@@ -212,52 +209,161 @@ impl StoreKey {
         out.extend_from_slice(&MAGIC);
         out.push(FORMAT_VERSION);
         out.extend_from_slice(&self.salt);
+        out.extend_from_slice(&duress.to_bytes());
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&ciphertext);
         Ok(out)
     }
+}
 
-    /// Open store bytes with this key.
+/// The duress guard stored in the header: a fixed marker sealed under a key
+/// derived from the *duress* passphrase. Entering that passphrase at unlock
+/// opens the marker, which the daemon treats as a signal to wipe (panic) rather
+/// than unlock. With no duress passphrase the bytes are random, so no passphrase
+/// opens them — and because the field is always present, its presence does not
+/// reveal whether duress is configured.
+///
+/// Threat note: the guard is offline-attackable like any passphrase hash, but
+/// recovering the duress passphrase only lets an attacker *trigger destruction*,
+/// never read content — so the leak is low-value.
+#[derive(Clone)]
+pub struct Duress {
+    salt: [u8; SALT_LEN],
+    nonce: [u8; NONCE_LEN],
+    sealed: [u8; DURESS_BOX_LEN],
+}
+
+impl Duress {
+    /// No duress passphrase: random bytes that no passphrase can open.
+    ///
+    /// # Panics
+    /// If the OS entropy source is unavailable.
+    #[must_use]
+    pub fn none() -> Self {
+        let mut d = Self {
+            salt: [0u8; SALT_LEN],
+            nonce: [0u8; NONCE_LEN],
+            sealed: [0u8; DURESS_BOX_LEN],
+        };
+        getrandom::getrandom(&mut d.salt).expect("OS entropy source unavailable");
+        getrandom::getrandom(&mut d.nonce).expect("OS entropy source unavailable");
+        getrandom::getrandom(&mut d.sealed).expect("OS entropy source unavailable");
+        d
+    }
+
+    /// Set a duress passphrase: seal the marker under a key derived from it.
     ///
     /// # Errors
-    /// [`StoreError::BadFormat`] on a bad header, [`StoreError::Decrypt`] on a
-    /// wrong key / tampered file, [`StoreError::Codec`] on malformed contents.
-    pub fn open(&self, bytes: &[u8]) -> Result<StoreData, StoreError> {
-        let (nonce, ciphertext) = split_body(bytes)?;
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(self.key.as_ref()));
-        let aad = header_aad();
-        let mut plaintext = cipher
-            .decrypt(
-                XNonce::from_slice(nonce),
+    /// [`StoreError::Kdf`] / [`StoreError::Decrypt`] on derivation / AEAD failure.
+    ///
+    /// # Panics
+    /// If the OS entropy source is unavailable.
+    pub fn set(passphrase: &[u8]) -> Result<Self, StoreError> {
+        let mut salt = [0u8; SALT_LEN];
+        let mut nonce = [0u8; NONCE_LEN];
+        getrandom::getrandom(&mut salt).expect("OS entropy source unavailable");
+        getrandom::getrandom(&mut nonce).expect("OS entropy source unavailable");
+        let key = derive_key(passphrase, &salt)?;
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
+        let ct = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
                 Payload {
-                    msg: ciphertext,
-                    aad: &aad,
+                    msg: &DURESS_MARKER,
+                    aad: &header_aad(),
                 },
             )
             .map_err(|_| StoreError::Decrypt)?;
-        let data = postcard::from_bytes(&plaintext).map_err(|_| StoreError::Codec);
-        plaintext.zeroize();
-        data
+        let mut sealed = [0u8; DURESS_BOX_LEN];
+        sealed.copy_from_slice(&ct);
+        Ok(Self {
+            salt,
+            nonce,
+            sealed,
+        })
+    }
+
+    /// Does `passphrase` open the guard (i.e. is it the duress passphrase)?
+    #[must_use]
+    pub fn matches(&self, passphrase: &[u8]) -> bool {
+        let Ok(key) = derive_key(passphrase, &self.salt) else {
+            return false;
+        };
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
+        matches!(
+            cipher.decrypt(
+                XNonce::from_slice(&self.nonce),
+                Payload { msg: &self.sealed, aad: &header_aad() },
+            ),
+            Ok(pt) if pt == DURESS_MARKER
+        )
+    }
+
+    fn to_bytes(&self) -> [u8; DURESS_LEN] {
+        let mut b = [0u8; DURESS_LEN];
+        b[..SALT_LEN].copy_from_slice(&self.salt);
+        b[SALT_LEN..SALT_LEN + NONCE_LEN].copy_from_slice(&self.nonce);
+        b[SALT_LEN + NONCE_LEN..].copy_from_slice(&self.sealed);
+        b
+    }
+
+    fn from_bytes(b: &[u8; DURESS_LEN]) -> Self {
+        let mut d = Self {
+            salt: [0u8; SALT_LEN],
+            nonce: [0u8; NONCE_LEN],
+            sealed: [0u8; DURESS_BOX_LEN],
+        };
+        d.salt.copy_from_slice(&b[..SALT_LEN]);
+        d.nonce.copy_from_slice(&b[SALT_LEN..SALT_LEN + NONCE_LEN]);
+        d.sealed.copy_from_slice(&b[SALT_LEN + NONCE_LEN..]);
+        d
     }
 }
 
-/// Read the salt from a store header.
-fn salt_of(bytes: &[u8]) -> Result<[u8; SALT_LEN], StoreError> {
-    check_header(bytes)?;
-    let start = MAGIC.len() + 1;
-    let mut salt = [0u8; SALT_LEN];
-    salt.copy_from_slice(&bytes[start..start + SALT_LEN]);
-    Ok(salt)
+/// The contents recovered by the real passphrase: decrypted state, the held
+/// key, and the duress guard (so re-saves preserve it).
+pub struct UnlockedStore {
+    pub data: StoreData,
+    pub key: StoreKey,
+    pub duress: Duress,
 }
 
-/// Validate the header and split off `(nonce, ciphertext)`.
-fn split_body(bytes: &[u8]) -> Result<(&[u8], &[u8]), StoreError> {
+/// Result of opening a store with a candidate passphrase.
+pub enum Opened {
+    /// The real passphrase. Boxed: this variant is much larger than the others.
+    Unlocked(Box<UnlockedStore>),
+    /// The duress passphrase: the caller must wipe, not unlock.
+    Duress,
+    /// Neither — a wrong passphrase (or a tampered ciphertext).
+    Wrong,
+}
+
+/// A validated store header split into its parts.
+struct Header<'a> {
+    salt: [u8; SALT_LEN],
+    duress: [u8; DURESS_LEN],
+    nonce: &'a [u8],
+    ciphertext: &'a [u8],
+}
+
+/// Validate the header and split it into its parts.
+fn parse_header(bytes: &[u8]) -> Result<Header<'_>, StoreError> {
     check_header(bytes)?;
-    let nonce_start = MAGIC.len() + 1 + SALT_LEN;
-    Ok((
-        &bytes[nonce_start..nonce_start + NONCE_LEN],
-        &bytes[HEADER_LEN..],
-    ))
+    let mut off = MAGIC.len() + 1;
+    let mut salt = [0u8; SALT_LEN];
+    salt.copy_from_slice(&bytes[off..off + SALT_LEN]);
+    off += SALT_LEN;
+    let mut duress = [0u8; DURESS_LEN];
+    duress.copy_from_slice(&bytes[off..off + DURESS_LEN]);
+    off += DURESS_LEN;
+    let nonce = &bytes[off..off + NONCE_LEN];
+    off += NONCE_LEN;
+    Ok(Header {
+        salt,
+        duress,
+        nonce,
+        ciphertext: &bytes[off..],
+    })
 }
 
 fn check_header(bytes: &[u8]) -> Result<(), StoreError> {
@@ -270,21 +376,45 @@ fn check_header(bytes: &[u8]) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Seal `data` under `passphrase` (derives a fresh key + salt). Convenience for
-/// one-shot use; the daemon holds a [`StoreKey`] across saves instead.
+/// Open store bytes with a candidate `passphrase`. Distinguishes the real
+/// passphrase (returns the decrypted state), the duress passphrase
+/// ([`Opened::Duress`] — the caller wipes), and a wrong one.
 ///
 /// # Errors
-/// [`StoreError::Kdf`] / [`StoreError::Codec`] / [`StoreError::Decrypt`].
-pub fn seal(passphrase: &[u8], data: &StoreData) -> Result<Vec<u8>, StoreError> {
-    StoreKey::new(passphrase)?.seal(data)
-}
-
-/// Open store bytes sealed under `passphrase`.
-///
-/// # Errors
-/// [`StoreError::BadFormat`] / [`StoreError::Decrypt`] / [`StoreError::Codec`].
-pub fn open(passphrase: &[u8], bytes: &[u8]) -> Result<StoreData, StoreError> {
-    StoreKey::for_existing(passphrase, bytes)?.open(bytes)
+/// [`StoreError::BadFormat`] on a bad header, [`StoreError::Codec`] on malformed
+/// decrypted contents, [`StoreError::Kdf`] on a derivation failure.
+pub fn open(passphrase: &[u8], bytes: &[u8]) -> Result<Opened, StoreError> {
+    let header = parse_header(bytes)?;
+    let key = derive_key(passphrase, &header.salt)?;
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
+    let aad = header_aad();
+    match cipher.decrypt(
+        XNonce::from_slice(header.nonce),
+        Payload {
+            msg: header.ciphertext,
+            aad: &aad,
+        },
+    ) {
+        Ok(mut plaintext) => {
+            let data = postcard::from_bytes(&plaintext).map_err(|_| StoreError::Codec);
+            plaintext.zeroize();
+            Ok(Opened::Unlocked(Box::new(UnlockedStore {
+                data: data?,
+                key: StoreKey {
+                    key,
+                    salt: header.salt,
+                },
+                duress: Duress::from_bytes(&header.duress),
+            })))
+        }
+        Err(_) => {
+            if Duress::from_bytes(&header.duress).matches(passphrase) {
+                Ok(Opened::Duress)
+            } else {
+                Ok(Opened::Wrong)
+            }
+        }
+    }
 }
 
 /// AEAD associated data: the cleartext header (magic ‖ version), so it cannot be
@@ -316,6 +446,20 @@ pub fn read_file(path: &std::path::Path) -> Result<Vec<u8>, StoreError> {
     Ok(std::fs::read(path)?)
 }
 
+/// Best-effort secure delete of the store file (for `burn`): overwrite with
+/// zeros, then unlink. A no-op if the file is absent. True erasure depends on
+/// the medium (SSD wear-levelling, copy-on-write filesystems may retain old
+/// blocks); the store is encrypted regardless, so deleting the ciphertext is
+/// what makes it unrecoverable in practice.
+pub fn delete_file(path: &std::path::Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if let Ok(len) = usize::try_from(meta.len()) {
+            let _ = std::fs::write(path, vec![0u8; len]);
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,45 +485,53 @@ mod tests {
         }
     }
 
+    fn seal_no_duress(pp: &[u8]) -> Vec<u8> {
+        StoreKey::new(pp)
+            .unwrap()
+            .seal(&Duress::none(), &sample())
+            .unwrap()
+    }
+
     #[test]
     fn seal_open_round_trip() {
-        let data = sample();
-        let sealed = seal(b"correct horse", &data).unwrap();
+        let sealed = seal_no_duress(b"correct horse");
         // The header is cleartext; the seed must not appear in the file.
         assert_eq!(&sealed[..4], b"SXST");
         assert!(!sealed.windows(32).any(|w| w == [7u8; 32]));
-        let back = open(b"correct horse", &sealed).unwrap();
-        assert_eq!(back, data);
+        let Opened::Unlocked(u) = open(b"correct horse", &sealed).unwrap() else {
+            panic!("should unlock")
+        };
+        assert_eq!(u.data, sample());
     }
 
     #[test]
-    fn wrong_passphrase_fails_closed() {
-        let sealed = seal(b"right", &sample()).unwrap();
-        assert!(matches!(open(b"wrong", &sealed), Err(StoreError::Decrypt)));
+    fn wrong_passphrase_is_wrong_not_duress() {
+        let sealed = seal_no_duress(b"right");
+        assert!(matches!(open(b"wrong", &sealed), Ok(Opened::Wrong)));
     }
 
     #[test]
-    fn tampered_ciphertext_fails() {
-        let mut sealed = seal(b"pw", &sample()).unwrap();
+    fn tampered_ciphertext_fails_closed() {
+        let mut sealed = seal_no_duress(b"pw");
         let last = sealed.len() - 1;
         sealed[last] ^= 0x01;
-        assert!(matches!(open(b"pw", &sealed), Err(StoreError::Decrypt)));
+        // Right passphrase, but the body no longer authenticates → not unlocked.
+        assert!(matches!(open(b"pw", &sealed), Ok(Opened::Wrong)));
     }
 
     #[test]
     fn tampered_header_fails() {
-        let mut sealed = seal(b"pw", &sample()).unwrap();
+        let mut sealed = seal_no_duress(b"pw");
         sealed[4] = FORMAT_VERSION + 1; // bump the version byte
         assert!(matches!(open(b"pw", &sealed), Err(StoreError::BadFormat)));
-        // Flip a magic byte.
-        let mut sealed = seal(b"pw", &sample()).unwrap();
-        sealed[0] ^= 0xFF;
+        let mut sealed = seal_no_duress(b"pw");
+        sealed[0] ^= 0xFF; // flip a magic byte
         assert!(matches!(open(b"pw", &sealed), Err(StoreError::BadFormat)));
     }
 
     #[test]
     fn truncated_is_bad_format() {
-        let sealed = seal(b"pw", &sample()).unwrap();
+        let sealed = seal_no_duress(b"pw");
         assert!(matches!(
             open(b"pw", &sealed[..HEADER_LEN - 1]),
             Err(StoreError::BadFormat)
@@ -388,9 +540,27 @@ mod tests {
 
     #[test]
     fn distinct_salt_and_nonce_per_seal() {
-        let a = seal(b"pw", &sample()).unwrap();
-        let b = seal(b"pw", &sample()).unwrap();
-        // Same passphrase + data, but salt+nonce are random → different bytes.
-        assert_ne!(a, b);
+        // Same passphrase + data, but salt/nonce/duress are random → different.
+        assert_ne!(seal_no_duress(b"pw"), seal_no_duress(b"pw"));
+    }
+
+    #[test]
+    fn duress_passphrase_is_distinguished() {
+        let key = StoreKey::new(b"real").unwrap();
+        let duress = Duress::set(b"panic").unwrap();
+        let sealed = key.seal(&duress, &sample()).unwrap();
+
+        assert!(matches!(open(b"real", &sealed), Ok(Opened::Unlocked(_))));
+        assert!(matches!(open(b"panic", &sealed), Ok(Opened::Duress)));
+        assert!(matches!(open(b"neither", &sealed), Ok(Opened::Wrong)));
+    }
+
+    #[test]
+    fn no_duress_never_matches() {
+        let sealed = seal_no_duress(b"real");
+        // With no duress set, a wrong passphrase is never mistaken for duress.
+        for pp in [&b"x"[..], b"panic", b"styx-duress-v1!!"] {
+            assert!(matches!(open(pp, &sealed), Ok(Opened::Wrong)));
+        }
     }
 }

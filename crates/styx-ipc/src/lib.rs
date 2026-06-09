@@ -84,6 +84,11 @@ pub enum Command {
     /// restart, re-deriving the identity. Required before other commands when a
     /// store exists.
     Unlock { passphrase: String },
+    /// `styx duress` — set or clear the duress passphrase (an empty string
+    /// clears it). Entering it at unlock wipes instead of unlocking.
+    SetDuress { passphrase: String },
+    /// `styx burn` — kill switch: irreversibly wipe all secrets and the store.
+    Burn,
     /// `styx lock` — soft-lock: clear the in-RAM key.
     Lock,
     /// `styx stop` — orderly daemon shutdown.
@@ -355,6 +360,10 @@ mod tests {
         round_trip_command(&Command::Unlock {
             passphrase: "pw".into(),
         });
+        round_trip_command(&Command::SetDuress {
+            passphrase: "panic".into(),
+        });
+        round_trip_command(&Command::Burn);
         round_trip_command(&Command::Lock);
         round_trip_command(&Command::Stop);
     }

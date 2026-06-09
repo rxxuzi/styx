@@ -60,9 +60,14 @@ and nonce are fresh on every save.
   fixed order. A pinned test guards this; if a future version changes how keys
   are generated, the store records a version so it can migrate rather than
   silently produce a different identity.
-- A **duress passphrase** (a second passphrase that opens a decoy or wipes
-  instead of unlocking) is a planned extension; the format carries a version
-  byte to add it without ambiguity. Not implemented yet.
+- A **duress passphrase** is supported (`styx duress`): the store header carries
+  a marker sealed under a key derived from the duress passphrase. Entering it at
+  `styx unlock` opens the marker, which the daemon treats as a signal to wipe the
+  store and come up as a fresh empty account, rather than unlocking. When none is
+  set the field is random, so its presence does not reveal whether duress is
+  configured. The guard is offline-attackable like any passphrase hash, but
+  recovering the duress passphrase only lets an attacker trigger destruction,
+  never read content.
 - Bootstrap runs without a one-time prekey, because re-deriving one from the
   seed would reuse it. Replay of a first-contact message is bounded instead by
   one-time invite consumption (an invite opens exactly one conversation).

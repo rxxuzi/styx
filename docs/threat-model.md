@@ -159,8 +159,10 @@ Honesty matters more than a clean list. Today:
   single-use one. Replay of a first-contact message is bounded by one-time invite
   consumption.
 - **Endpoint compromise is out of scope.** If your unlocked device is
-  compromised, Styx cannot protect what that device can read. A panic/duress wipe
-  is planned but not yet implemented.
+  compromised, Styx cannot protect what that device can read. For coercion there
+  is a panic wipe (`styx burn`) and a duress passphrase (entering it at unlock
+  wipes the store and presents a fresh empty account instead of unlocking) — but
+  these do not help against a device that is already unlocked and observed.
 - **Metadata you cannot hide from your own network.** That you are using Tor at
   all may be observable to your local network or ISP (use a bridge if that
   matters); Styx does not obscure it.
