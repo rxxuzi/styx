@@ -30,7 +30,7 @@ use crate::relay::{
     create_queue, AuthSecret, QueueId, RelayError, RelayWireError, AUTH_LEN, QUEUE_ID_LEN,
 };
 use crate::store::{self, PersistedContact, PersistedInbox, StoreData, StoreKey, GENERATE_VERSION};
-use crate::transport::{ByteStream, TcpTransport, Transport};
+use crate::transport::{TcpTransport, Transport};
 
 /// Base64 (standard alphabet) for the opaque invite string. A pragmatic
 /// encoding until the `styx://invite/v1/...` form lands; the bytes are
@@ -140,6 +140,10 @@ pub struct Node {
     /// While true the identity is absent and commands point the user at
     /// `styx unlock`.
     awaiting_unlock: bool,
+    /// Bootstrapped Tor client for dialling `.onion` relays, created lazily on
+    /// first onion use and reused. `tor` builds only.
+    #[cfg(feature = "tor")]
+    onion: Option<crate::onion::OnionTransport>,
 }
 
 impl Node {
@@ -247,6 +251,28 @@ impl Node {
         self.awaiting_unlock = path.exists();
         self.store_path = Some(path);
     }
+
+    /// Ensure a bootstrapped Tor client exists when `addr` selects the onion
+    /// transport, returning a cheap clone for [`dial_relay`]. Bootstrapping is
+    /// slow and done once; a failure returns `None` so the dial fails closed
+    /// (never a clearnet fallback).
+    #[cfg(feature = "tor")]
+    async fn ensure_onion(&mut self, addr: &str) -> OnionHandle {
+        if !is_onion_addr(addr) {
+            return None;
+        }
+        if self.onion.is_none() {
+            match crate::onion::OnionTransport::bootstrap().await {
+                Ok(transport) => self.onion = Some(transport),
+                Err(_) => return None,
+            }
+        }
+        self.onion.clone()
+    }
+
+    #[cfg(not(feature = "tor"))]
+    #[allow(clippy::unused_async, clippy::unused_self)]
+    async fn ensure_onion(&mut self, _addr: &str) -> OnionHandle {}
 
     fn init(&mut self) -> Response {
         if self.awaiting_unlock {
@@ -626,7 +652,8 @@ impl Node {
                 message: "configure a relay first: styx relay add <onion>".to_string(),
             };
         };
-        let mut relay = match dial_relay(&addr).await {
+        let onion = self.ensure_onion(&addr).await;
+        let mut relay = match dial_relay(&addr, &onion).await {
             Ok(s) => s,
             Err(e) => {
                 return Response::Error {
@@ -710,12 +737,13 @@ impl Node {
     /// Create any pending-invite receive queues that do not yet exist on the
     /// relay (minting is a pure state op, so the queue create is deferred here).
     async fn ensure_invite_queues(&mut self, addr: &str) {
+        let onion = self.ensure_onion(addr).await;
         for idx in 0..self.pending_invites.len() {
             if self.pending_invites[idx].created {
                 continue;
             }
             let inbox = self.pending_invites[idx].inbox.clone();
-            let Ok(mut relay) = dial_relay(addr).await else {
+            let Ok(mut relay) = dial_relay(addr, &onion).await else {
                 continue;
             };
             let created = matches!(
@@ -741,6 +769,7 @@ impl Node {
     /// connection request afterwards has no pending invite to match and cannot
     /// open a second session.
     async fn accept_pending(&mut self, addr: &str) {
+        let onion = self.ensure_onion(addr).await;
         let (Some(my_id), Some(pk)) = (self.identity.as_ref(), self.prekeys.as_ref()) else {
             return;
         };
@@ -751,7 +780,7 @@ impl Node {
                 continue;
             }
             let inbox = self.pending_invites[idx].inbox.clone();
-            let Ok(mut relay) = dial_relay(addr).await else {
+            let Ok(mut relay) = dial_relay(addr, &onion).await else {
                 continue;
             };
             let mut rng = os_rng();
@@ -798,6 +827,7 @@ impl Node {
     /// Drain established sessions, buffering decrypted plaintext. A stray or
     /// replayed frame must not kill a session, so a receive error is skipped.
     async fn drain_sessions(&mut self, addr: &str) {
+        let onion = self.ensure_onion(addr).await;
         let with_session: Vec<usize> = self
             .contacts
             .iter()
@@ -806,7 +836,7 @@ impl Node {
             .map(|(i, _)| i)
             .collect();
         for idx in with_session {
-            let Ok(mut relay) = dial_relay(addr).await else {
+            let Ok(mut relay) = dial_relay(addr, &onion).await else {
                 continue;
             };
             let mut rng = os_rng();
@@ -906,11 +936,110 @@ fn contact_from_persisted(p: PersistedContact) -> Option<Contact> {
     })
 }
 
-/// Dial the relay. TCP for now (the de-risk transport, §9a); §9c swaps this for
-/// the onion transport with no change to the callers, which are generic over
-/// [`ByteStream`].
-async fn dial_relay(addr: &str) -> std::io::Result<impl ByteStream> {
-    TcpTransport.dial(addr).await
+/// A connection to a relay, over whichever transport the address selects: a
+/// `host:port` dials TCP, a `<base32>.onion:port` dials over Tor (§9c). Both
+/// satisfy [`ByteStream`](crate::transport::ByteStream), so the relay/conn code
+/// is identical over either.
+enum RelayStream {
+    Tcp(tokio::net::TcpStream),
+    // Boxed: a `DataStream` is much larger than a `TcpStream`.
+    #[cfg(feature = "tor")]
+    Onion(Box<arti_client::DataStream>),
+}
+
+impl tokio::io::AsyncRead for RelayStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            RelayStream::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            #[cfg(feature = "tor")]
+            RelayStream::Onion(s) => std::pin::Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for RelayStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            RelayStream::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            #[cfg(feature = "tor")]
+            RelayStream::Onion(s) => std::pin::Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            RelayStream::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(feature = "tor")]
+            RelayStream::Onion(s) => std::pin::Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            RelayStream::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(feature = "tor")]
+            RelayStream::Onion(s) => std::pin::Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// A bootstrapped Tor client handle, or nothing on a non-`tor` build. The daemon
+/// obtains one (cloning the cached client) before a dial loop, so a `.onion`
+/// relay can be reached without re-bootstrapping or borrowing the node.
+#[cfg(feature = "tor")]
+type OnionHandle = Option<crate::onion::OnionTransport>;
+#[cfg(not(feature = "tor"))]
+type OnionHandle = ();
+
+/// Does this relay address select the onion transport? True when the host's
+/// last label is `onion` (case-insensitive); a `host:port` selects TCP.
+fn is_onion_addr(addr: &str) -> bool {
+    let host = addr.split(':').next().unwrap_or(addr);
+    host.rsplit('.')
+        .next()
+        .is_some_and(|label| label.eq_ignore_ascii_case("onion"))
+}
+
+/// Dial the relay over the transport its address selects. Fails closed: a
+/// `.onion` address never falls back to a clearnet path.
+async fn dial_relay(addr: &str, onion: &OnionHandle) -> std::io::Result<RelayStream> {
+    if is_onion_addr(addr) {
+        dial_onion(addr, onion).await
+    } else {
+        Ok(RelayStream::Tcp(TcpTransport.dial(addr).await?))
+    }
+}
+
+#[cfg(feature = "tor")]
+async fn dial_onion(addr: &str, onion: &OnionHandle) -> std::io::Result<RelayStream> {
+    match onion {
+        Some(transport) => Ok(RelayStream::Onion(Box::new(transport.dial(addr).await?))),
+        None => Err(std::io::Error::other(
+            "onion relay unavailable (Tor did not bootstrap)",
+        )),
+    }
+}
+
+#[cfg(not(feature = "tor"))]
+#[allow(clippy::unused_async)] // mirrors the tor signature
+async fn dial_onion(_addr: &str, _onion: &OnionHandle) -> std::io::Result<RelayStream> {
+    Err(std::io::Error::other(
+        "this build has no Tor support; rebuild with --features tor for a .onion relay",
+    ))
 }
 
 /// Build the receive queue an invite points at: the send half is the invite

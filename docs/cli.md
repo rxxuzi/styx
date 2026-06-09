@@ -76,10 +76,40 @@ These manage which relays *you* use. To *run* a relay (it is just a `styxd` in
 relay mode — untrusted, holds no keys, sees only opaque queue ids and fixed-size
 frames):
 
-    styxd --relay <bind-addr>     e.g. styxd --relay 127.0.0.1:9000
+    styxd --relay <bind-addr>     TCP, e.g. styxd --relay 127.0.0.1:9000
+    styxd --relay onion           over a Tor onion service (needs --features tor)
 
-The relay address you give to `styx relay add` is a TCP `host:port` for now;
-the onion-served relay lands later.
+The relay address you give to `styx relay add` selects the transport by its
+form: a `host:port` dials TCP, a `<base32>.onion:port` dials over Tor. A `.onion`
+relay never falls back to a clearnet path — if Tor is unavailable the dial fails
+closed.
+
+### Running over Tor (manual)
+
+The onion path needs live Tor, so it is not exercised by the automated tests;
+verify it by hand. Build with the feature and start a relay:
+
+    cargo run -p styx-cli --features tor -- ...        # client commands
+    cargo run -p styx-daemon --features tor --bin styxd -- --relay onion
+
+`styxd --relay onion` prints its `<base32>.onion:9150` address once the service
+publishes (this can take a minute). Then, on two machines (or two daemons on
+different sockets), all using that same onion relay:
+
+    styx relay add <relay>.onion:9150
+    styx init
+    styx invite                       # on B; hand the string to A out of band
+    styx add <invite>                 # on A
+    styx msg <contact> "hello"        # on A — bootstraps the session over Tor
+    styx chat <contact>               # on B — watch it arrive
+
+Notes:
+- Tor bootstrap and descriptor publication are slow (tens of seconds to a
+  minute). The first connection waits on rendezvous.
+- The "post before the recipient's queue exists → `NoSuchQueue`" race from the
+  TCP case is more pronounced over Tor; leave a longer pause after `invite`
+  before the first `msg`.
+- All parties must use the **same** relay (the one the invite names).
 
 ## Config
 

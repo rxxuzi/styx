@@ -78,6 +78,10 @@ fn io_other<E: std::fmt::Display>(e: E) -> io::Error {
 
 /// Dial side: a bootstrapped Tor client that connects out to onion
 /// addresses. Implements [`Transport`] exactly like `TcpTransport`.
+///
+/// Cheap to [`Clone`] (the `TorClient` is internally reference-counted), so the
+/// daemon bootstraps once and clones the handle per dial.
+#[derive(Clone)]
 pub struct OnionTransport {
     client: TorClient<PreferredRuntime>,
 }

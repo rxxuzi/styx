@@ -15,7 +15,8 @@ use styx_daemon::paths::default_ipc_endpoint;
 use styx_daemon::{serve_relay, Relay, TcpListenerIncoming};
 
 const USAGE: &str = "usage: styxd [--detach] [--socket <endpoint>]\n   \
-                     or: styxd --relay <bind-addr>   (run an untrusted relay)";
+                     or: styxd --relay <bind-addr>   (run an untrusted TCP relay)\n   \
+                     or: styxd --relay onion          (run a relay over a Tor onion service)";
 
 struct Args {
     endpoint: String,
@@ -69,9 +70,55 @@ fn main() {
         .build()
         .expect("build tokio runtime");
     match args.relay {
+        Some(arg) if arg == "onion" => runtime.block_on(run_relay_onion()),
         Some(addr) => runtime.block_on(run_relay(addr)),
         None => runtime.block_on(run(args.endpoint)),
     }
+}
+
+/// Relay over a Tor onion service (§9c): launch the service, print its `.onion`
+/// address to share, and serve queues over it. The relay code is transport-
+/// generic, so this is the TCP relay with the listener swapped for an onion one.
+#[cfg(feature = "tor")]
+async fn run_relay_onion() {
+    use styx_daemon::Listener as _; // transport trait, for `local_addr`
+    use styx_daemon::{serve_relay, OnionListener, OnionTransport, Relay};
+
+    eprintln!("styxd: bootstrapping Arti onto the Tor network (can take tens of seconds)...");
+    let transport = match OnionTransport::bootstrap().await {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("styxd: tor bootstrap failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let listener = match OnionListener::launch(transport.client(), "styx-relay") {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("styxd: onion service launch failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let addr = listener
+        .local_addr()
+        .unwrap_or_else(|_| "<unknown>".to_string());
+    eprintln!("styxd: relay onion address: {addr}");
+    eprintln!("styxd: peers run:  styx relay add {addr}");
+    eprintln!("styxd: publishing the descriptor can take a minute before peers can reach it...");
+    let relay = Arc::new(Mutex::new(Relay::new()));
+    if let Err(e) = serve_relay(relay, listener).await {
+        eprintln!("styxd: relay error: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(feature = "tor"))]
+#[allow(clippy::unused_async)] // mirrors the tor signature for `block_on`
+async fn run_relay_onion() {
+    eprintln!(
+        "styxd: this build has no Tor support; rebuild with --features tor for an onion relay"
+    );
+    std::process::exit(2);
 }
 
 /// Relay mode (SPEC §9.2): an untrusted relay is just a `styxd` serving message
